@@ -27,6 +27,27 @@ def _unit_travel(zenith, azimuth):
                         torch.cos(zenith)], dim=-1)
 
 
+def _azimuth_cs(u):
+    """cos, sin of the azimuth of each (N, 3) direction; (1, 0) for vertical ones."""
+    rho = torch.sqrt(u[:, 0] ** 2 + u[:, 1] ** 2)
+    ok = rho > 1e-9
+    safe = torch.where(ok, rho, torch.ones_like(rho))
+    return (torch.where(ok, u[:, 0] / safe, torch.ones_like(rho)),
+            torch.where(ok, u[:, 1] / safe, torch.zeros_like(rho)))
+
+
+def _track_basis(u):
+    """(N, 3, 3) orthonormal rows of the track frame: the travel direction u; e_h, the
+    horizontal unit vector perpendicular to it (du/d azimuth / sin zenith); and
+    e_v = u x e_h (-du/d zenith), perpendicular to the track in its vertical plane."""
+    u = u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    c, s = _azimuth_cs(u)
+    zero = torch.zeros_like(c)
+    e_h = torch.stack([-s, c, zero], dim=1)
+    e_v = torch.stack([-u[:, 2] * c, -u[:, 2] * s, u[:, 0] * c + u[:, 1] * s], dim=1)
+    return torch.stack([u, e_h, e_v], dim=1)
+
+
 def _om_to_string(pts3, string_xy, device):
     """(n_pts,) string index per OM by exact (x, y) match; n_strings marks 'none'."""
     n = pts3.shape[0]
@@ -287,6 +308,15 @@ class OMFisherNetLoss(LossFunction):
         bounded memory; 'direct' keeps the whole graph.
     net_dtype : torch dtype or None
         None uses the default (float64 in nugget); float32 halves memory and time.
+    vertex_frame : 'global' or 'track'
+        Basis of the vertex block the net predicts (with 'position' in fisher_params).
+        'global': x, y, z. 'track': along the track, horizontally perpendicular to it, and
+        perpendicular in its vertical plane (see _track_basis). The along-track direction
+        is the weakly constrained one; in the track frame it is one fixed axis of the
+        Cholesky factor instead of a direction-dependent mix of x, y, z, so small errors no
+        longer leak it into energy and the angles. Targets are rotated into that frame and
+        predictions back to x, y, z exactly (F = J^T F_net J), so the output is in global
+        x, y, z either way. Stored in the checkpoint.
     """
 
     def __init__(self, device=None, fisher_params=('energy', 'zenith', 'azimuth'),
@@ -297,7 +327,8 @@ class OMFisherNetLoss(LossFunction):
                  include_direction=True, width=256, depth=6, dropout=0.0, learning_rate=1e-3,
                  lr_schedule='onecycle', warmup_frac=0.1, weight_decay=0.0,
                  eps_floor=1e-6, weight_tau='median', target_mode='exact',
-                 geometry_grads='chunked', net_dtype=None, print_loss=False):
+                 geometry_grads='chunked', net_dtype=None, print_loss=False,
+                 vertex_frame='global'):
         super().__init__(device=device)
         if resolution_type not in ('angular', 'energy', 'vertex'):
             raise ValueError("resolution_type must be 'angular', 'energy' or 'vertex'")
@@ -315,6 +346,11 @@ class OMFisherNetLoss(LossFunction):
                              f"'azimuth', 'position', 'x', 'y', 'z'; got {list(fisher_params)}")
         if resolution_type == 'vertex' and not set(_VERTEX) & set(self.fisher_params):
             raise ValueError("resolution_type='vertex' needs 'position' in fisher_params")
+        if vertex_frame not in ('global', 'track'):
+            raise ValueError("vertex_frame must be 'global' or 'track'")
+        if vertex_frame == 'track' and not set(_VERTEX) <= set(self.fisher_params):
+            raise ValueError("vertex_frame='track' needs 'position' (x, y, z) in fisher_params")
+        self.vertex_frame = vertex_frame
         self.resolution_type = resolution_type
         # the vertex defaults are stored, so a checkpoint keeps the scale it was trained in
         self.param_scales = {**{c: VERTEX_SCALE for c in _VERTEX if c in self.fisher_params},
@@ -424,6 +460,26 @@ class OMFisherNetLoss(LossFunction):
             d[:, i] = energy if s == 'relative' else float(s)
         return d
 
+    def _vertex_basis(self, u):
+        """(R (N, k, k), Fisher rows (k,)): the net's vertex coordinates are R @ the global
+        ones on those rows. None: the net works in global coordinates."""
+        if self.vertex_frame != 'track':
+            return None
+        return _track_basis(u), [self.fisher_params.index(c) for c in _VERTEX]
+
+    def _reframe(self, F, u, to_net=False):
+        """(N,P,P) Fisher between global parameters and the net's, for (N,3) directions u:
+        F_global = J^T F_net J with J = R on the vertex rows, 1 elsewhere (R orthogonal)."""
+        basis = self._vertex_basis(u.reshape(-1, 3).to(F.dtype))
+        if basis is None:
+            return F
+        R, idx = basis
+        iv = torch.as_tensor(idx, device=F.device)
+        J = torch.eye(self.P, dtype=F.dtype, device=F.device).repeat(F.shape[0], 1, 1)
+        J[:, iv.unsqueeze(1), iv.unsqueeze(0)] = R
+        Jt = J.transpose(1, 2)
+        return J @ F @ Jt if to_net else Jt @ F @ J
+
     def _scaled(self, F, energy):
         """F' = D F D, symmetrised: the dimensionless matrix the net works in."""
         d = self._scales(energy)
@@ -467,11 +523,12 @@ class OMFisherNetLoss(LossFunction):
         return self._scaled_from_output(y) / (d.unsqueeze(2) * d.unsqueeze(1))
 
     def _tensors(self, data):
-        """-> context, log-Cholesky target, tr F', and F' upper triangle (N, P(P+1)/2)."""
+        """-> context, log-Cholesky target, tr F', and F' upper triangle (N, P(P+1)/2), all
+        in the net's vertex frame."""
         dev = self.device
         E = data['energy'].double().to(dev)
-        F = data['F'].double().to(dev)
         u = _unit_travel(data['zenith'].double(), data['azimuth'].double()).to(dev)
+        F = self._reframe(data['F'].double().to(dev), u, to_net=True)
         ctx = self.build_context(data['om_pos'].double().to(dev),
                                  data['vertex'].double().to(dev), E, u)
         y, tr = self.fisher_to_target(F, E)
@@ -487,7 +544,7 @@ class OMFisherNetLoss(LossFunction):
         self.optimizer = torch.optim.AdamW(self.net.parameters(), lr=self.learning_rate,
                                            weight_decay=self.weight_decay)
         n = sum(p.numel() for p in self.net.parameters())
-        print(f"OMFisherNetLoss: params {self.fisher_params}, target_dim={self.target_dim}, "
+        print(f"{type(self).__name__}: params {self.fisher_params}, target_dim={self.target_dim}, "
               f"width={self.width}, depth={self.depth}, weights={n:,}")
 
     def predict_fisher(self, om_pos, vertex, energy, direction):
@@ -496,7 +553,8 @@ class OMFisherNetLoss(LossFunction):
         ctx = (ctx - self.context_mean.to(ctx.dtype)) / self.context_std.to(ctx.dtype)
         y = self.net(ctx.to(self.param_dtype)).to(ctx.dtype)
         y = y * self.target_std.to(ctx.dtype) + self.target_mean.to(ctx.dtype)
-        return self.target_to_fisher(y, energy.reshape(-1).to(ctx.dtype))
+        F = self.target_to_fisher(y, energy.reshape(-1).to(ctx.dtype))
+        return self._reframe(F, direction)
 
     def _freeze(self):
         """Inference use: eval mode, and no gradients into the net's own weights."""
@@ -520,7 +578,7 @@ class OMFisherNetLoss(LossFunction):
         self.tau_diag = (diag.median(0).values.clamp_min(1e-12) if self.weight_tau == 'median'
                          else torch.full((self.P,), max(float(self.weight_tau or 0.0), 1e-12),
                                          dtype=diag.dtype, device=diag.device))
-        print(f"  normalisers from {ctx.shape[0]:,} OMs; tau = {self.tau:.3g}, "
+        print(f"  normalisers from {ctx.shape[0]:,} rows; tau = {self.tau:.3g}, "
               f"tau_diag = {[f'{t:.3g}' for t in self.tau_diag.tolist()]}")
 
     @property
@@ -722,6 +780,25 @@ class OMFisherNetLoss(LossFunction):
         w = torch.sigmoid(_as_t(string_weights, self.device))
         return (w.reshape(1, -1, 1, 1) * F_str).sum(dim=1), ev
 
+    def _aggregate(self, res, metric):
+        """One number from per-event resolutions: 'fom' (1/sqrt(mean 1/res^2)), 'median' or
+        'mean'; non-finite or zero resolutions count as 1e6."""
+        ok = torch.isfinite(res) & (res > 1e-15)
+        if ok.any():
+            safe = torch.where(ok, torch.nan_to_num(res, nan=1e6, posinf=1e6).clamp_min(1e-15),
+                               torch.full_like(res, 1e6))
+            if metric == 'fom':
+                total = 1.0 / torch.sqrt(torch.mean(1.0 / safe ** 2))
+            elif metric == 'median':
+                total = torch.median(safe)
+            else:
+                total = torch.mean(safe)
+        else:
+            total = torch.tensor(1.0, device=self.device, dtype=res.dtype, requires_grad=True)
+        if self.print_loss:
+            print(f'{type(self).__name__}: {total.item():.6g} ({int(ok.sum())}/{len(res)} usable)')
+        return total
+
     def __call__(self, geom_dict, **kwargs):
         """Same contract as FlowFisherResolutionLoss.__call__.
 
@@ -763,20 +840,7 @@ class OMFisherNetLoss(LossFunction):
 
         res = resolution_from_fisher(F, self.fisher_params, ev['energy'], ev['zenith'],
                                      self.resolution_type, use_rel_e)
-        ok = torch.isfinite(res) & (res > 1e-15)
-        if ok.any():
-            safe = torch.where(ok, torch.nan_to_num(res, nan=1e6, posinf=1e6).clamp_min(1e-15),
-                               torch.full_like(res, 1e6))
-            if metric == 'fom':
-                total = 1.0 / torch.sqrt(torch.mean(1.0 / safe ** 2))
-            elif metric == 'median':
-                total = torch.median(safe)
-            else:
-                total = torch.mean(safe)
-        else:
-            total = torch.tensor(1.0, device=self.device, dtype=res.dtype, requires_grad=True)
-        if self.print_loss:
-            print(f'OMFisherNetLoss: {total.item():.6g} ({int(ok.sum())}/{len(res)} usable)')
+        total = self._aggregate(res, metric)
 
         if chunked:
             A, = torch.autograd.grad(total, F_in, retain_graph=True, allow_unused=True)
@@ -804,7 +868,7 @@ class OMFisherNetLoss(LossFunction):
             'width': self.width, 'depth': self.depth,
             'dropout': self.dropout, 'eps_floor': self.eps_floor,
             'weight_tau': self.weight_tau, 'tau': self.tau, 'target_mode': self.target_mode,
-            'net_dtype': self.net_dtype,
+            'net_dtype': self.net_dtype, 'vertex_frame': self.vertex_frame,
             'context_mean': cpu(self.context_mean), 'context_std': cpu(self.context_std),
             'target_mean': cpu(self.target_mean), 'target_std': cpu(self.target_std),
             'tau_diag': cpu(self.tau_diag),
@@ -814,6 +878,7 @@ class OMFisherNetLoss(LossFunction):
     def load_model(self, filepath):
         ck = torch.load(filepath, map_location=self.device, weights_only=False)
         self.include_direction = bool(ck.get('include_direction', True))  # older nets all had it
+        self.vertex_frame = ck.get('vertex_frame', 'global')              # older nets: x, y, z
         for k in ('fisher_params', 'param_scales', *self._CONTEXT_FLAGS, 'width', 'depth',
                   'dropout', 'eps_floor', 'weight_tau', 'tau', 'target_mode', 'net_dtype',
                   'tau_diag', 'train_losses', 'val_losses'):

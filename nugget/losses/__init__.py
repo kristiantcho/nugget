@@ -6,6 +6,7 @@ from . import fisher_info
 from . import fisher_info_flow
 from . import fisher_info_flow_mc
 from . import fisher_info_om_net
+from . import fisher_info_string_net
 from . import fisher_info_jax
 from . import geometry_penalties
 from . import light_yield
@@ -17,5 +18,6 @@ from . import fisher_info_helpers
 from . import analysis_loss
 from . import flavor_classifier
 from . import flavor_surrogate
+from . import trigger_surrogate
 from . import reco_gd
 from . import cost_loss

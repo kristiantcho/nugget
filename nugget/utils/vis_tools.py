@@ -8249,8 +8249,8 @@ class Visualizer:
         from matplotlib.lines import Line2D
         from matplotlib.colors import to_rgb
 
-        if string_xy_history is None or len(string_xy_history) < 2:
-            ax.text(0.5, 0.5, "Need at least 2 string_xy snapshots to trace a history",
+        if string_xy_history is None or len(string_xy_history) == 0:
+            ax.text(0.5, 0.5, "No string_xy snapshots recorded yet",
                   ha='center', va='center', transform=ax.transAxes)
             return {'xy_snapshots': [], 'n_strings': 0}
 
@@ -8264,18 +8264,38 @@ class Visualizer:
             for w in string_weights_history
         ]
 
-        # Determine the active-string mask from the final snapshot's weights (if any),
-        # applied uniformly across all snapshots so each string's path is complete.
-        final_weights = weights[-1]
-        n_final = len(snapshots[-1])
-        if final_weights is not None and len(final_weights) == n_final:
-            w = final_weights
+        def active_mask(w, n):
+            """Strings with (post-sigmoid, if apply_sigmoid) weight >= weight_threshold; all without weights."""
+            if w is None or len(w) != n:
+                return np.ones(n, dtype=bool)
             if apply_sigmoid:
                 w = 1.0 / (1.0 + np.exp(-w))
-            w = np.nan_to_num(w, nan=0.0)
-            final_mask = w >= weight_threshold
-        else:
-            final_mask = np.ones(n_final, dtype=bool)
+            return np.nan_to_num(w, nan=0.0) >= weight_threshold
+
+        if n_snapshots == 1:
+            # First iteration: no path to trace yet, so show the initial geometry.
+            xy = snapshots[0][active_mask(weights[0], len(snapshots[0]))]
+            half = self.half_domain
+            if zoom_range is not None:
+                half = zoom_range
+            elif xy.size > 0 and np.isfinite(np.max(np.abs(xy))) and np.max(np.abs(xy)) > half:
+                half = float(np.max(np.abs(xy))) * 1.05
+            ax.set_xlim(-half, half)
+            ax.set_ylim(-half, half)
+            ax.scatter(xy[:, 0], xy[:, 1], c=color_start, alpha=0.8,
+                       s=25 * min(1.0, self.half_domain / half), zorder=4)
+            ax.legend(handles=[Line2D([0], [0], marker='o', color='none', markerfacecolor=color_start,
+                                      markersize=8, label='Initial string positions')],
+                      loc='best', fontsize='small')
+            ax.set_aspect('equal')
+            ax.set_xlabel('X')
+            ax.set_ylabel('Y')
+            ax.set_title(title)
+            return {'xy_snapshots': [[pt] for pt in xy], 'n_strings': len(xy)}
+
+        # Determine the active-string mask from the final snapshot's weights (if any),
+        # applied uniformly across all snapshots so each string's path is complete.
+        final_mask = active_mask(weights[-1], len(snapshots[-1]))
 
         # Walk snapshots backwards from the final one, matching each snapshot to the
         # previous one so string identity is tracked consistently even if string
@@ -8290,16 +8310,7 @@ class Visualizer:
 
         for snap_idx in range(n_snapshots - 2, -1, -1):
             xy_prev_full = snapshots[snap_idx]
-            w_prev = weights[snap_idx]
-            if w_prev is not None and len(w_prev) == len(xy_prev_full):
-                wp = w_prev
-                if apply_sigmoid:
-                    wp = 1.0 / (1.0 + np.exp(-wp))
-                wp = np.nan_to_num(wp, nan=0.0)
-                mask_prev = wp >= weight_threshold
-            else:
-                mask_prev = np.ones(len(xy_prev_full), dtype=bool)
-            xy_prev_active = xy_prev_full[mask_prev]
+            xy_prev_active = xy_prev_full[active_mask(weights[snap_idx], len(xy_prev_full))]
 
             if len(xy_prev_active) == 0:
                 # Nothing to match against this snapshot; paths stop extending here.

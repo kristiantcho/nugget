@@ -10,13 +10,13 @@ from nugget.losses.fisher_info_flow_mc import FlowFisherMCResolutionLoss
 from nugget.losses.fisher_info_om_net import (OMFisherNetLoss, OMFisherTargets,
                                               resolution_from_fisher)
 
-DEVICE = 'cuda:0'
+DEVICE = 'cuda:5'
 HIT_CKPT = './flow_models/best_mc_muon_hit_model_v1rl.pt'
 LY_CKPT = './flow_models/best_mc_ly_muon_flow_model_v1rl.pt'
 ATIME_CKPT = './flow_models/best_mc_atime_muon_flow_model_v1rlg.pt'
 
-CHECKPOINT = './fisher_models/best_om_muon_fisher_net_v1mciv.pt'
-HISTORY = './fisher_models/om_muon_fisher_net_v1mcivx_training_history.pkl'
+CHECKPOINT = './fisher_models/best_om_muon_fisher_net_v2mciv.pt'
+HISTORY = './fisher_models/om_muon_fisher_net_v2mcivx_training_history.pkl'
 
 # Parameters of the Fisher matrix. Any set FlowFisherResolutionLoss can scan works;
 # add 'position' for the vertex ('x', 'y', 'z', learned in units of 1000 m).
@@ -33,7 +33,7 @@ FISHER_N_STEPS = 16
 FISHER_CHUNK = 8192
 
 # MC targets: one draw per PMT for the light yield and one for the arrival time.
-MC_SAMPLES = 1
+MC_SAMPLES = 5
 
 N_STEPS = 2_000            # each step draws EVENTS_PER_STEP fresh events
 EVENTS_PER_STEP = 16 if TARGET_MODE == 'exact' else 128   # MC draws are ~20-40x cheaper
@@ -112,7 +112,7 @@ om_loss = OMFisherNetLoss(
     net_dtype=torch.float32,
 
     # --- optimisation ---
-    learning_rate=1e-3,
+    learning_rate=1e-4,
     lr_schedule='onecycle',
     warmup_frac=0.05,
     weight_decay=1e-5,
@@ -122,6 +122,9 @@ om_loss = OMFisherNetLoss(
     eps_floor=1e-6,             # added to F' before the Cholesky factor
     weight_tau='median',        # 'exact': dark-OM down-weighting; 'mc': error floor
     geometry_grads='chunked',
+    # vertex block learned along / across the track ('global': x, y, z); outputs are x, y, z either way
+    # vertex_frame='track' if 'position' in FISHER_PARAMS else 'global',
+    vertex_frame='global'
 )
 
 history = om_loss.fit_online(
@@ -138,6 +141,7 @@ history = om_loss.fit_online(
     save_every=5,               # in validations (every new best is saved anyway)
     checkpoint_path=CHECKPOINT,
     val_targets=exact_targets,  # exact validation: the true error, not error + noise
+    grad_clip=None,
 )
 pickle.dump(history, open(HISTORY, 'wb'))
 

@@ -105,8 +105,8 @@ class ToySampler(Sampler):
             
             event_params['position'] += torch.tensor([x_bias, y_bias, z_bias])*self.domain_size
             event_params_list.append(event_params)
-        
-        return event_params_list        
+
+        return self._apply_inelasticity(event_params_list)
         
     def sample_detector_points(self, num_points):
         """Sample points within the detector volume.
