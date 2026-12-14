@@ -1,8 +1,8 @@
-# *nugget*
+<p align="left">
+  <img src="nugget_logo.png" alt="Project Title" width="900">
+</p>
 
-
-**NeUtrino experiement Geometry optimization and General Evaluation Tool**
-
+## About
 *nugget* is a Python package for optimizing detector geometries of neutrino observatories using machine learning and optimization techniques.
 
 ## Features
