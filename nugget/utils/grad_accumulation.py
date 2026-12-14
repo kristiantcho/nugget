@@ -211,18 +211,32 @@ class GradientAccumulator:
 
     def __init__(self, loss_func, loss_name, repeats=1, device=None,
                  reduction="mean", owner=None, on_repeat=None, empty_cache=True,
-                 pool_extras=True):
+                 pool_extras=True, initial_repeats=None):
         if reduction not in ("mean", "sum"):
             raise ValueError(f"reduction must be 'mean' or 'sum', got {reduction!r}")
         self.loss_func = loss_func
         self.loss_name = loss_name
         self.repeats = max(int(repeats), 1)
+        # Repeats on the owner's first iteration (e.g. the full sample for the initial step and plots).
+        self.initial_repeats = None if initial_repeats is None else max(int(initial_repeats), 1)
         self.device = device
         self.reduction = reduction
         self.owner = owner
         self.on_repeat = on_repeat
         self.empty_cache = bool(empty_cache)
         self.pool_extras = bool(pool_extras)
+
+    @property
+    def repeats(self):
+        """Repeats of the current call: initial_repeats on the owner's first iteration, else the set count."""
+        it = getattr(self.owner, "current_iteration", None)
+        if self.initial_repeats is not None and it is not None and it == getattr(self.owner, "first_iteration", None):
+            return self.initial_repeats
+        return self._repeats
+
+    @repeats.setter
+    def repeats(self, value):
+        self._repeats = value
 
     # -- shared steps --------------------------------------------------
 

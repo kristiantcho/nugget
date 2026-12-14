@@ -8,25 +8,41 @@ M2_TO_CM2 = 1e4
 
 
 def event_arrays(events, travel_direction=True):
-    """Stack event dicts into (N,) tensors of energy, zenith, azimuth, cos_zenith in the arrival convention."""
+    """Stack event dicts into (N,) tensors of energy, zenith, azimuth, cos_zenith in the arrival convention.
+
+    'energy' is the neutrino energy, for weights and fluxes; 'visible_energy' is the event's own 'energy', what
+    the light model sees. They differ only for events with an inelastic conversion (interaction_sampler).
+    """
     def stack(key):
         return torch.stack([torch.as_tensor(e[key]).reshape(-1)[0] for e in events])
 
-    energy, zenith, azimuth = stack('energy'), stack('zenith'), stack('azimuth')
+    visible_energy, zenith, azimuth = stack('energy'), stack('zenith'), stack('azimuth')
+    energy = stack('neutrino_energy') if 'neutrino_energy' in events[0] else visible_energy
     if travel_direction:
         # Samplers emit the travel direction; transmission and atmospheric fluxes expect where the neutrino comes from.
         zenith = math.pi - zenith
         azimuth = torch.remainder(azimuth + math.pi, 2 * math.pi)
-    out = {'energy': energy, 'zenith': zenith, 'azimuth': azimuth, 'cos_zenith': torch.cos(zenith)}
+    out = {'energy': energy, 'visible_energy': visible_energy, 'zenith': zenith, 'azimuth': azimuth,
+           'cos_zenith': torch.cos(zenith)}
     if 'column_depth' in events[0]:  # RangeSampler events, g/cm^2
         out['column_depth'] = stack('column_depth')
+    if 'injection_radius' in events[0]:  # RangeSampler events, m: the disk each one was drawn on
+        out['injection_radius'] = stack('injection_radius')
     return out
 
 
-def generation_params(sampler):
-    """Generation settings of a CylinderSampler or RangeSampler, as keyword arguments for get_simulation_weights."""
+def generation_params(sampler, ev=None):
+    """Generation settings of a CylinderSampler or RangeSampler, as keyword arguments for get_simulation_weights.
+
+    ev, the event_arrays of the events, supplies each event's injection_radius (RangeSampler). An
+    adaptive_injection sampler needs it: its disks differ per event.
+    """
     if hasattr(sampler, 'injection_radius'):
         th_lo, th_hi = sampler.zenith_range
+        if ev is not None and 'injection_radius' in ev:
+            injection_radius = ev['injection_radius']
+        else:
+            injection_radius = None if getattr(sampler, 'adaptive_injection', False) else sampler.injection_radius
         return {
             'mode': 'ranged',
             'E_min': sampler.E_min,
@@ -36,7 +52,7 @@ def generation_params(sampler):
             # In the travel convention, as for CylinderSampler (the sampler's zenith_range is the arrival direction).
             'cos_range': (-math.cos(th_lo), -math.cos(th_hi)),
             'azimuth_range': tuple(sampler.azimuth_range),
-            'injection_radius': sampler.injection_radius,
+            'injection_radius': injection_radius,
         }
     kw = sampler.kwargs
     return {
@@ -163,22 +179,31 @@ def get_ranged_simulation_weights(
     batched=False,
     include_transmission=True,
     include_injection_area=True,
+    include_nc=False,
 ):
     """LeptonInjector ranged-mode OneWeight T * P_int * pi R_inj^2 / (N_gen q(E) p(Omega)), in GeV cm^2 sr.
 
-    P_int = 1 - exp(-N_A X sigma) with X the per-event total column depth (g/cm^2, RangeSampler's
-    'column_depth'). Directions are uniform over cos_range x azimuth_range. include_transmission=False
+    P_int = 1 - exp(-N_A X sigma_CC) with X the per-event total column depth (g/cm^2, RangeSampler's
+    'column_depth'), and T * P_int is averaged over nu and nubar with each one's own transmission.
+    Only CC by default: X includes the muon-range extension, where a CC muon can still reach the
+    detector but an NC interaction produces nothing visible. include_nc=True adds NC, for a cascade
+    sample generated with range_mode='none'. Directions are uniform over cos_range x azimuth_range. include_transmission=False
     gives LeptonWeighter's OneWeight, for fluxes already at the detector; True matches the surface fluxes
-    of flux_weights and the cylinder weights. include_injection_area=False leaves out pi R_inj^2, giving
-    the weight per m^2 of injection area, to be multiplied by a per-event area.
+    of flux_weights and the cylinder weights. injection_radius (m) is a number, or a (N,) tensor of each
+    event's own disk (adaptive injection; it may carry the geometry gradient). include_injection_area=False
+    leaves out pi R_inj^2, giving the weight per m^2 of injection area, to be multiplied by a per-event area.
     """
     if column_depth is None:
         raise ValueError("Ranged weights need each event's column_depth (from RangeSampler).")
+    if include_injection_area and injection_radius is None:
+        raise ValueError("Adaptive injection: each event has its own injection_radius. Use "
+                         "**generation_params(sampler, ev) with ev = event_arrays(events), "
+                         "or pass injection_radius=ev['injection_radius'].")
     area_fn, xsec, transmission = _effective_area_fn(batched, xsec, transmission)
     t_p_int = area_fn(
         cos_zenith, energy, None, None, xsec, transmission,
         flavor=flavor, average_nu_nubar=average_nu_nubar, include_projected_area=False,
-        column_depth=column_depth, include_transmission=include_transmission,
+        column_depth=column_depth, include_transmission=include_transmission, include_nc=include_nc,
     )
     disk_area = math.pi * injection_radius ** 2 if include_injection_area else 1.0  # m^2
     density = ranged_generation_density(energy, E_min=E_min, E_max=E_max, energy_dist=energy_dist,

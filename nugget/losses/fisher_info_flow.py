@@ -572,7 +572,7 @@ class FlowFisherResolutionLoss(LossFunction):
                                             signal_event_params, chunk=8192,
                                             empty_cache_after_event=False,
                                             verbose=False, events_per_batch=1,
-                                            _state_out=None):
+                                            detach_geometry=False, _state_out=None):
         """(n_events, n_strings, P, P).
 
         Every OM in ``points_3d`` is expanded into the PMT template; a point belongs
@@ -584,12 +584,24 @@ class FlowFisherResolutionLoss(LossFunction):
         string matching is detached, and has to be: it is an exact equality test.
         The gradient reaches ``string_xy`` (or ``slice_radius``, ...) through
         ``points_3d`` and the geometry's own graph, not through the lookup.
+
+        ``detach_geometry`` cuts ``points_3d`` from its graph whenever it is not being
+        tracked (geometry_grads=False, or pass 1 of 'chunked'). The context Jacobians
+        (jacfwd of build_context) close over the PMT positions, so an attached
+        ``points_3d`` gives every row a graph back to it even then; the accumulated
+        result holds every batch's graph and saved activations until it is freed --
+        memory that grows per batch and that empty_cache cannot release. Off by
+        default: that graph is also the only path by which a geometry_grads=False
+        result reaches ``points_3d`` at all (a partial gradient, through the
+        Jacobians only).
         """
         pts3 = _as_t(points_3d, self.device, self.dtype).reshape(-1, 3)
         # Follow points_3d only if something upstream (string_xy, z_values, ...)
         # actually needs it; otherwise the create_graph cost buys nothing.
         # 'chunked' builds F graph-free here and gets the gradient in _position_grad.
         self._track = self.geometry_grads in (True, 'auto') and pts3.requires_grad
+        if detach_geometry and not self._track:
+            pts3 = pts3.detach()
         if self._track and self.use_torch_compile:
             raise ValueError("points_3d requires grad, but position gradients need "
                              "double backward, which torch.compile rejects.")
@@ -815,6 +827,8 @@ class FlowFisherResolutionLoss(LossFunction):
                     'use_relative_energy', 'empty_cache_after_event',
                     'precomputed_fisher_info_per_string_per_event',
                     'fisher_info_chunk_size', 'fisher_info_events_per_batch',
+                    'detach_geometry' (see compute_fisher_per_string_per_event;
+                    True for inference with a points_3d that requires grad),
                     'verbose'.
         """
         points_3d = geom_dict.get('points_3d', None)
@@ -830,6 +844,7 @@ class FlowFisherResolutionLoss(LossFunction):
         chunk = int(kwargs.get('fisher_info_chunk_size', 8192))
         epb = int(kwargs.get('fisher_info_events_per_batch', 1))
         verbose = bool(kwargs.get('verbose', False))
+        detach_geometry = bool(kwargs.get('detach_geometry', False))
         precomp = kwargs.get('precomputed_fisher_info_per_string_per_event', None)
 
         if params is None:
@@ -849,7 +864,8 @@ class FlowFisherResolutionLoss(LossFunction):
             F_str = self.compute_fisher_per_string_per_event(
                 string_xy, points_3d, params, chunk=chunk,
                 empty_cache_after_event=empty_cache, verbose=verbose,
-                events_per_batch=epb, _state_out=row_states)
+                events_per_batch=epb, detach_geometry=detach_geometry,
+                _state_out=row_states)
         else:
             if self.geometry_grads and getattr(points_3d, 'requires_grad', False):
                 print("FlowFisherResolutionLoss: points_3d requires grad but a "

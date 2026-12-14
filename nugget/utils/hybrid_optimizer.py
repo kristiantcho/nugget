@@ -19,6 +19,7 @@ Configuration lives in ``loss_params_dict``::
 
     loss_params = {
         'loss_repeats':   {'angular_resolution_loss': 8, 'fisher_analysis_loss': 4},
+        'loss_repeats_initial': {'fisher_analysis_loss': 10},  # first iteration of each optimize() call only
         'loss_devices':   {'angular_resolution_loss': 'cuda:1'},
         'loss_reduction': {'angular_resolution_loss': 'mean'},   # or 'sum'
         'loss_accumulators': {'fisher_analysis_loss': 'analysis'},  # default: 'base'
@@ -127,12 +128,14 @@ def wrap_losses(loss_func_dict, loss_params_dict, owner, verbose=True, label="Hy
     reduction_map = loss_params_dict.get("loss_reduction", {}) or {}
     on_repeat_map = loss_params_dict.get("on_repeat", {}) or {}
     accumulator_map = loss_params_dict.get("loss_accumulators", {}) or {}
+    # Repeats for the first iteration of each optimize() call only, e.g. the full sample for the initial step and plots.
+    initial_map = loss_params_dict.get("loss_repeats_initial", {}) or {}
     empty_cache = loss_params_dict.get("empty_cache_per_repeat", True)
 
-    unknown = (set(repeats_map) | set(devices_map) | set(accumulator_map)) - set(loss_func_dict)
+    unknown = (set(repeats_map) | set(devices_map) | set(accumulator_map) | set(initial_map)) - set(loss_func_dict)
     if unknown:
         raise KeyError(
-            f"loss_repeats / loss_devices / loss_accumulators name losses that are not in "
+            f"loss_repeats / loss_repeats_initial / loss_devices / loss_accumulators name losses that are not in "
             f"loss_func_dict: {sorted(unknown)}"
         )
 
@@ -146,7 +149,7 @@ def wrap_losses(loss_func_dict, loss_params_dict, owner, verbose=True, label="Hy
 
         repeats = int(repeats_map.get(loss_name, 1))
         device = devices_map.get(loss_name, None)
-        if repeats <= 1 and device is None and loss_name not in accumulator_map:
+        if repeats <= 1 and device is None and loss_name not in accumulator_map and loss_name not in initial_map:
             wrapped[loss_name] = loss_func
             continue
 
@@ -161,6 +164,7 @@ def wrap_losses(loss_func_dict, loss_params_dict, owner, verbose=True, label="Hy
             owner=owner,
             on_repeat=hook,
             empty_cache=empty_cache,
+            initial_repeats=initial_map.get(loss_name),
         )
         wrapped[loss_name] = accumulating
         accumulators[loss_name] = accumulating
@@ -169,7 +173,8 @@ def wrap_losses(loss_func_dict, loss_params_dict, owner, verbose=True, label="Hy
         print(f"{label}: gradient accumulation plan")
         for loss_name, acc in accumulators.items():
             where = acc.device if acc.device is not None else f"{owner.device} (primary)"
-            print(f"  {loss_name}: {type(acc).__name__}, {acc.repeats}x on {where} "
+            first = f" ({acc.initial_repeats}x on the first iteration)" if acc.initial_repeats else ""
+            print(f"  {loss_name}: {type(acc).__name__}, {acc._repeats}x{first} on {where} "
                   f"[{acc.reduction}]")
     return wrapped, accumulators
 

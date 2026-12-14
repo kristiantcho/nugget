@@ -853,8 +853,8 @@ class CylinderSampler(Sampler):
             }
             event_params_list.append(event_params)
 
-        return event_params_list
-    
+        return self._apply_inelasticity(event_params_list)
+
     def sample_detector_points(self, num_points):
         """
         Sample points within the cylindrical detector volume.

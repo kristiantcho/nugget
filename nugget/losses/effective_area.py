@@ -83,7 +83,9 @@ def _extract_energy_and_cos_zenith_batch(event_params_batch, device, dtype):
     if isinstance(event_params_batch, dict):
         if "energy" not in event_params_batch:
             raise ValueError("event_params_batch must include 'energy'")
-        energy = torch.as_tensor(event_params_batch["energy"], device=device, dtype=dtype).reshape(-1)
+        # The neutrino energy, where an inelastic conversion has replaced 'energy' by the lepton's.
+        energy = torch.as_tensor(event_params_batch.get("neutrino_energy", event_params_batch["energy"]),
+                                 device=device, dtype=dtype).reshape(-1)
 
         if "cos_zenith" in event_params_batch:
             cos_zenith = torch.as_tensor(event_params_batch["cos_zenith"], device=device, dtype=dtype).reshape(-1)
@@ -101,7 +103,8 @@ def _extract_energy_and_cos_zenith_batch(event_params_batch, device, dtype):
         for event_params in event_params_batch:
             if "energy" not in event_params:
                 raise ValueError("Each event must include 'energy'")
-            energies.append(torch.as_tensor(event_params["energy"], device=device, dtype=dtype).reshape(-1)[0])
+            energies.append(torch.as_tensor(event_params.get("neutrino_energy", event_params["energy"]),
+                                            device=device, dtype=dtype).reshape(-1)[0])
 
             if "cos_zenith" in event_params:
                 cos_zeniths.append(torch.as_tensor(event_params["cos_zenith"], device=device, dtype=dtype).reshape(-1)[0])
@@ -515,6 +518,16 @@ def interaction_prob_from_column_depth(column_depth, energy, xsec, which="CC_nu"
     return -torch.expm1(-AVOGADRO * column_depth * sigma)
 
 
+def _transmission(transmission, cos_theta, energy, flavor):
+    """transmission(cos_theta, energy, flavor) as a tensor on cos_theta's device and dtype."""
+    t = transmission(cos_theta, energy, flavor=flavor)
+    if isinstance(t, torch.Tensor):
+        return t
+    if isinstance(cos_theta, torch.Tensor):
+        return torch.as_tensor(t, device=cos_theta.device, dtype=cos_theta.dtype)
+    return torch.as_tensor(t, dtype=torch.float64)
+
+
 def neutrino_effective_area_many(
     cos_theta,
     energy,
@@ -528,6 +541,7 @@ def neutrino_effective_area_many(
     include_projected_area: bool = True,
     column_depth=None,
     include_transmission: bool = True,
+    include_nc: bool = True,
 ):
     """Calculate neutrino effective area for many events in a single batched call.
 
@@ -535,6 +549,9 @@ def neutrino_effective_area_many(
     (treated as 1) and only ``transmission * interaction_prob`` is returned.
     ``column_depth`` (g/cm^2, per event) replaces the cylinder chord and muon-range
     extension in the interaction probability; ranged-mode events carry it already.
+    Neutrinos and antineutrinos each get their own transmission, and the nu/nubar
+    average (or sum) is taken of the product T * P_int. ``include_nc=False`` keeps
+    only CC, for samples simulated as CC muon tracks.
     """
     if not isinstance(cos_theta, torch.Tensor):
         cos_theta = torch.as_tensor(cos_theta)
@@ -544,11 +561,10 @@ def neutrino_effective_area_many(
         energy = energy.to(device=cos_theta.device, dtype=cos_theta.dtype)
 
     if include_transmission:
-        tprob = transmission(cos_theta, energy, flavor=flavor)
-        if not isinstance(tprob, torch.Tensor):
-            tprob = torch.as_tensor(tprob, device=cos_theta.device, dtype=cos_theta.dtype)
+        t_nu = _transmission(transmission, cos_theta, energy, flavor)
+        t_nubar = _transmission(transmission, cos_theta, energy, flavor + "bar")
     else:
-        tprob = 1.0
+        t_nu = t_nubar = 1.0
 
     number_density = 33.3679E21  # 1/cm^-3
     nucleon_density = 18 * number_density
@@ -571,20 +587,21 @@ def neutrino_effective_area_many(
         lamb = torch.as_tensor(lamb, device=chord_len_local.device, dtype=chord_len_local.dtype)
         return 1 - torch.exp(-chord_len_local / lamb)
 
+    def _p(suffix):
+        p = _int_prob("CC" + suffix, extend_range=flavor == "numu")
+        if include_nc:
+            p = p + _int_prob("NC" + suffix)
+        return p
+
     factor = 0.5 if average_nu_nubar else 1.0
-    int_prob_cc = factor * (
-        _int_prob("CC_nu", extend_range=flavor == "numu")
-        + _int_prob("CC_nubar", extend_range=flavor == "numu")
-    )
-    int_prob_nc = factor * (_int_prob("NC_nu") + _int_prob("NC_nubar"))
-    int_prob = int_prob_cc + int_prob_nc
+    t_p_int = factor * (t_nu * _p("_nu") + t_nubar * _p("_nubar"))
 
     if not include_projected_area:
         proj_a = 1.0
     else:
         proj_a = projected_area(cos_theta, cyl_radius, cyl_height)
 
-    return tprob * int_prob * proj_a
+    return t_p_int * proj_a
 
 def cyl_volume(cyl_radius, cyl_height):
     """Calculate cylinder volume"""
@@ -649,48 +666,44 @@ def neutrino_effective_area(
     include_projected_area: bool = True,
     column_depth=None,
     include_transmission: bool = True,
+    include_nc: bool = True,
 ):
     """Calculate neutrino effective area.
 
     If ``include_projected_area`` is False, the projected-area factor is omitted
     (treated as 1) and only ``transmission * interaction_prob`` is returned.
     ``column_depth`` (g/cm^2) replaces the cylinder chord in the interaction probability.
+    Neutrinos and antineutrinos each get their own transmission, and the nu/nubar
+    average (or sum) is taken of the product T * P_int. ``include_nc=False`` keeps
+    only CC, for samples simulated as CC muon tracks.
     """
     if xsec is None:
         xsec = CrossSection()
     if include_transmission:
         if transmission is None:
             transmission = TransmissionProb()
-        tprob = transmission(cos_theta, energy, flavor=flavor)
-        # Convert transmission probability to torch tensor if needed
-        if not isinstance(tprob, torch.Tensor):
-            if isinstance(cos_theta, torch.Tensor):
-                tprob = torch.as_tensor(tprob, device=cos_theta.device, dtype=cos_theta.dtype)
-            else:
-                tprob = torch.as_tensor(tprob, dtype=torch.float64)
+        t_nu = _transmission(transmission, cos_theta, energy, flavor)
+        t_nubar = _transmission(transmission, cos_theta, energy, flavor + "bar")
     else:
-        tprob = 1.0
+        t_nu = t_nubar = 1.0
 
-    if average_nu_nubar:
-        factor = 0.5
-    else:
-        factor = 1
+    factor = 0.5 if average_nu_nubar else 1
 
-    int_prob_CC = factor * (
-        interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="CC_nu", extend_range=flavor=="numu", column_depth=column_depth) +
-        interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="CC_nubar", extend_range=flavor=="numu", column_depth=column_depth)
-    )
-    int_prob_NC = factor * (
-        interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="NC_nu", column_depth=column_depth) +
-        interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="NC_nubar", column_depth=column_depth)
-    )
-    int_prob = int_prob_CC + int_prob_NC
+    def _p(suffix):
+        p = interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="CC" + suffix,
+                             extend_range=flavor == "numu", column_depth=column_depth)
+        if include_nc:
+            p = p + interaction_prob(cos_theta, energy, cyl_radius, cyl_height, xsec, which="NC" + suffix,
+                                     column_depth=column_depth)
+        return p
+
+    int_prob = factor * (t_nu * _p("_nu") + t_nubar * _p("_nubar"))
     if not include_projected_area:
         proj_a = 1.0
     else:
         proj_a = projected_area(cos_theta, cyl_radius, cyl_height)
 
-    return tprob * int_prob * proj_a
+    return int_prob * proj_a
 
 
 
@@ -883,7 +896,8 @@ class EffectiveAreaLoss(LossFunction):
             if 'energy' not in event_params:
                 raise ValueError("Each event must provide 'energy' for per-event effective area mode")
 
-            energy = torch.as_tensor(event_params['energy'], device=self.device, dtype=points_3d.dtype).reshape(-1)[0]
+            energy = torch.as_tensor(event_params.get('neutrino_energy', event_params['energy']),
+                                     device=self.device, dtype=points_3d.dtype).reshape(-1)[0]
 
             if 'cos_zenith' in event_params:
                 cos_zenith = torch.as_tensor(event_params['cos_zenith'], device=self.device, dtype=points_3d.dtype).reshape(-1)[0]
@@ -1000,7 +1014,8 @@ class EffectiveAreaLoss(LossFunction):
 
             # Extract energies and cos_zenith for all events upfront (cheap, no surrogate)
             all_energies = torch.stack([
-                torch.as_tensor(ep['energy'], device=self.device, dtype=points_3d.dtype).reshape(-1)[0]
+                torch.as_tensor(ep.get('neutrino_energy', ep['energy']), device=self.device,
+                                dtype=points_3d.dtype).reshape(-1)[0]
                 for ep in all_events
             ])
             all_cos_zenith = torch.stack([

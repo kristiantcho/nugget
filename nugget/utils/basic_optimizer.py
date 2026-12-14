@@ -430,7 +430,10 @@ class Optimizer():
             + [0]
         )
         self._stopped_early_on_nan = False
+        # Read by the gradient accumulators (loss_repeats_initial: more repeats on the first iteration).
+        self.first_iteration = max_iter
         for it in range(max_iter, max_iter+n_iter):
+            self.current_iteration = it
             if self._stopped_early_on_nan:
                 break
             nan_retries = 0
@@ -452,7 +455,11 @@ class Optimizer():
                 vis_kwargs.update({'iteration': it})
                 if self.sample_every is not None:
                     if loss_params_dict.get('signal_sampler', None) is not None and it % self.sample_every == 0:
-                        loss_params_dict['signal_event_params'] = loss_params_dict['signal_sampler'].sample_events(loss_params_dict.get('num_events', 100))
+                        # A RangeSampler with muon_propagation or adaptive_injection needs the current geometry.
+                        for sampler_key in ('signal_sampler', 'background_sampler'):
+                            if getattr(loss_params_dict.get(sampler_key), 'needs_geometry', False):
+                                loss_params_dict[sampler_key].geometry = self.geom_dict
+                        loss_params_dict['signal_event_params'] =loss_params_dict['signal_sampler'].sample_events(loss_params_dict.get('num_events', 100))
                         # print(f"Resampled events at iteration {it}")
                         if loss_params_dict.get('background_sampler', None) is not None:
                             loss_params_dict['background_event_params'] = loss_params_dict['background_sampler'].sample_events(loss_params_dict.get('num_events', 100))
@@ -602,6 +609,7 @@ class Optimizer():
                 
                 break
 
+        self.current_iteration = None  # calls outside the loop use the normal repeats
         if self._stopped_early_on_nan:
             # The iteration that triggered the stop never ran the usual save block
             # (its history was rolled back), so make sure the last non-NaN geometry

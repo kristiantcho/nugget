@@ -1,5 +1,6 @@
 from nugget.geometries.base_geometry import Geometry
 import torch
+from torch.nn import functional as F
 import numpy as np
 
 class DynamicString(Geometry):
@@ -7,13 +8,30 @@ class DynamicString(Geometry):
     
     def __init__(self, device=None, dim=3, domain_size=2,
                 total_points = 150, n_strings = 30,
-                n_cjbs = 10,
+                n_cjbs = 0,
                 random_xy = False,
                 custom_z_spacing = None, points_per_string = None,
-                custom_string_spacing = None, hex_type='hexagonal', hybrid_mix_init=0.5):
+                custom_string_spacing = None, hex_type='hexagonal', hybrid_mix_init=0.5,
+                random_assignment_logits = False, assignment_logits_init = 1.0, assignment_logits_std = 1.0,
+                assignment_activation = 'sigmoid', cjb_weight_gate = 'sigmoid'):
         super().__init__(device=device, dim=dim, domain_size=domain_size)
         self.n_strings = n_strings
         self.n_cjbs = n_cjbs
+        # 'sigmoid': independent per-connection probabilities; 'softmax': each string's
+        # weights over the CJBs sum to 1 (exactly one connection per string).
+        if assignment_activation not in ('sigmoid', 'softmax'):
+            raise ValueError(f"assignment_activation must be 'sigmoid' or 'softmax', got {assignment_activation!r}")
+        self.assignment_activation = assignment_activation
+        # cjb_weights from the assignment weights p: 'sigmoid' = sigmoid(6 (sum_i p_ij - 0.9));
+        # 'probability' = 1 - prod_i (1 - p_ij), the chance that at least one string uses CJB j.
+        if cjb_weight_gate not in ('sigmoid', 'probability'):
+            raise ValueError(f"cjb_weight_gate must be 'sigmoid' or 'probability', got {cjb_weight_gate!r}")
+        self.cjb_weight_gate = cjb_weight_gate
+        # Initial string-CJB assignment logits: constant `assignment_logits_init`, or, with
+        # `random_assignment_logits`, drawn from N(assignment_logits_init, assignment_logits_std^2).
+        self.random_assignment_logits = random_assignment_logits
+        self.assignment_logits_init = assignment_logits_init
+        self.assignment_logits_std = assignment_logits_std
         self.points_per_string = points_per_string
         self.total_points = int(self.n_strings * self.points_per_string) if self.points_per_string is not None else total_points
         self.random_xy = random_xy
@@ -56,11 +74,28 @@ class DynamicString(Geometry):
         if self.points_per_string is not None:
             self.total_points = int(self.n_strings * self.points_per_string)
             
-    def _calculate_cjb_weights(self, cjb_xy, assignment_logits):
-        weights = torch.sigmoid(assignment_logits)
-        cjb_usage = torch.sum(weights, dim=0)
+    def _init_assignment_logits(self, n_strings, n_cjbs):
+        """Fresh (n_strings, n_cjbs) leaf of assignment logits."""
+        logits = torch.full((n_strings, n_cjbs), float(self.assignment_logits_init),
+                            device=self.device, dtype=torch.float64)
+        if self.random_assignment_logits:
+            logits = logits + float(self.assignment_logits_std) * torch.randn_like(logits)
+        return logits.requires_grad_()
+
+    def _calculate_assignment_weights(self, assignment_logits):
+        """(n_strings, n_cjbs) connection weights from the raw logits."""
+        if self.assignment_activation == 'softmax':
+            return F.softmax(assignment_logits, dim=1)  # over CJBs, per string
+        return torch.sigmoid(assignment_logits)
+
+    def _calculate_cjb_weights(self, cjb_xy, assignment_weights):
+        if self.cjb_weight_gate == 'probability':
+            # In log space; the clamp keeps log1p finite (and its gradient non-NaN) at p = 1.
+            log_unused = torch.log1p(-assignment_weights).sum(dim=0)
+            return (1 - torch.exp(log_unused)).to(dtype=cjb_xy.dtype)
+        cjb_usage = torch.sum(assignment_weights, dim=0)
         return (
-            torch.sigmoid((cjb_usage-0.9)*6).to(dtype=cjb_xy.dtype),
+            torch.sigmoid((cjb_usage-0.9)*6).to(dtype=cjb_xy.dtype)
         )
 
     def initialize_points(self, initial_geometry=None, **kwargs):
@@ -157,19 +192,13 @@ class DynamicString(Geometry):
                     dtype=torch.float64,
                 ).detach().clone().requires_grad_()
             else:
-                assignment_logits = torch.full(
-                    (result['string_xy'].shape[0], result['cjb_xy'].shape[0]),
-                    1.0,
-                    device=self.device,
-                    dtype=torch.float64,
-                    requires_grad=True,
+                assignment_logits = self._init_assignment_logits(
+                    result['string_xy'].shape[0], result['cjb_xy'].shape[0]
                 )
-            cjb_weights = self._calculate_cjb_weights(
-                result['cjb_xy'], assignment_logits
-            )
+            assignment_weights = self._calculate_assignment_weights(assignment_logits)
             result['assignment_logits'] = assignment_logits
-           
-            result['cjb_weights'] = cjb_weights
+            result['assignment_weights'] = assignment_weights
+            result['cjb_weights'] = self._calculate_cjb_weights(result['cjb_xy'], assignment_weights)
             
             # Process z_values if available
             if 'z_values' in initial_geometry:
@@ -493,14 +522,9 @@ class DynamicString(Geometry):
         if self.random_xy:
             string_xy = torch.rand(self.n_strings, 2, device=self.device) * self.domain_size - self.half_domain
         cjb_xy = self.cjb_hex_grid.clone()
-        assignment_logits = torch.empty(
-            (string_xy.shape[0], cjb_xy.shape[0]),
-            device=self.device,
-            dtype=torch.float64,
-        ).fill_(1.0).requires_grad_()
-        cjb_weights = self._calculate_cjb_weights(
-            cjb_xy, assignment_logits
-        )
+        assignment_logits = self._init_assignment_logits(string_xy.shape[0], cjb_xy.shape[0])
+        assignment_weights = self._calculate_assignment_weights(assignment_logits)
+        cjb_weights = self._calculate_cjb_weights(cjb_xy, assignment_weights)
 
         points_3d = torch.zeros(self.total_points, 3, device=self.device)
         z_values_final = None
@@ -537,7 +561,7 @@ class DynamicString(Geometry):
             "string_xy": string_xy,
             "cjb_xy": cjb_xy,
             "assignment_logits": assignment_logits,
-            "cjbs_string_connections": cjbs_string_connections,
+            "assignment_weights": assignment_weights,
             "cjb_weights": cjb_weights,
             "string_indices": string_indices_final,
             "points_per_string_list": points_per_string_list_final,
@@ -611,9 +635,8 @@ class DynamicString(Geometry):
         # z comes straight from z_values. This replaces the old per-string Python
         # loop (which called int(points_per_string_list[s]) every string, forcing
         # a device sync per string per step on GPU) -- see _point_to_string_index.
-        cjb_weights = self._calculate_cjb_weights(
-            cjb_xy, assignment_logits
-        )
+        assignment_weights = self._calculate_assignment_weights(assignment_logits)
+        cjb_weights = self._calculate_cjb_weights(cjb_xy, assignment_weights)
 
         if z_values.shape[0] > 0:
             p2s = self._point_to_string_index(points_per_string_list)  # (n_points,)
@@ -629,7 +652,8 @@ class DynamicString(Geometry):
             "string_xy": string_xy,
             "cjb_xy": cjb_xy,
             "assignment_logits": assignment_logits,
+            "assignment_weights": assignment_weights,
             "cjb_weights": cjb_weights,
-            "string_indices": string_indices, 
+            "string_indices": string_indices,
             "points_per_string_list": points_per_string_list,
         }

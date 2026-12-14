@@ -34,7 +34,21 @@ class Sampler:
         event_params['lepton'] = None
         
         raise NotImplementedError("Surrogate model not implemented.")
-    
+
+    def _apply_inelasticity(self, events):
+        """Optionally convert the events' neutrino energies to outgoing lepton energies.
+
+        Off unless the sampler was built with the kwarg inelasticity=True (or an InelasticitySampler);
+        inelasticity_channel picks the channel ('CC' by default). See nugget.samplers.interaction_sampler.
+        """
+        kwargs = getattr(self, 'kwargs', None) or {}
+        option = kwargs.get('inelasticity', False)
+        if option is False or option is None:
+            return events
+        from nugget.samplers.interaction_sampler import apply_inelasticity
+        return apply_inelasticity(events, option, channel=kwargs.get('inelasticity_channel', 'CC'),
+                                  generator=getattr(self, 'rng', None), device=self.device)
+
     def sample_detector_points(self, num_points, **kwargs):
         """
         Sample detector points in the geometry.

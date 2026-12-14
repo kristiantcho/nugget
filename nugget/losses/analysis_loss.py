@@ -6,6 +6,7 @@ from nugget.losses.base_loss import LossFunction
 from nugget.samplers.sim_weights import (event_arrays, generation_params, get_simulation_weights,
                                          ranged_generation_density, M2_TO_CM2)
 from nugget.samplers.flux_weights import get_flux_weights, model_parameter_values
+from nugget.samplers.interaction_sampler import neutrino_energy
 from nugget.losses.effective_area import CrossSection, TransmissionProb
 from nugget.losses.fisher_info import WeightedResolutionLoss
 from nugget.losses.fisher_info_om_net import covariance_from_fisher, resolution_from_covariance
@@ -54,21 +55,19 @@ def chunked_soft_histogram(weights, xs, edges, sigmas, chunk_size=None):
     return total
 
 
-def fit_injection_radius(points, d, point_weights=None, scale=1.5, softness=20.0):
-    """(n,) injection-disk radius around the geometry for each travel direction d (n, 3); the disk is centred at the origin.
+def _scatter(values, index, n, fill):
+    """(n, ...) tensor with values in the rows index and fill elsewhere; differentiable in values."""
+    full = torch.full((n, *values.shape[1:]), fill, dtype=values.dtype, device=values.device)
+    return full.index_copy(0, index.to(values.device), values)
 
-    The radius is scale x a weighted soft maximum of the modules' distances from the line through the
-    origin along d. It is differentiable in the module positions and weights, never exceeds the hard
-    maximum, and a module whose weight goes to 0 drops out.
-    """
-    w = (torch.ones(points.shape[0], dtype=points.dtype, device=points.device) if point_weights is None
-         else point_weights.to(points.dtype))
-    along = points @ d.to(points.dtype).T                                    # (M, n)
-    dist = torch.sqrt(((points * points).sum(1, keepdim=True) - along ** 2).clamp_min(1e-12))
-    # Weighted log-mean-exp: between the weighted mean and the max distance, -> max as softness -> 0.
-    log_w = torch.log(w.clamp_min(1e-30)).unsqueeze(1)
-    soft_max = softness * (torch.logsumexp(dist / softness + log_w, dim=0) - torch.log(w.sum()))
-    return scale * soft_max
+
+def _energy_axes(event):
+    """The vis plots' energy-axis choices: neutrino energy, and the muon energy (at the detector once
+    propagated) if the event was converted."""
+    axes = {'neutrino_energy': neutrino_energy(event)}
+    if 'neutrino_energy' in event:
+        axes['muon_energy'] = event['energy']
+    return axes
 
 
 def poisson_fisher_matrix(mu, grad_mu):
@@ -115,32 +114,39 @@ class AnalysisLoss(LossFunction):
             out = out['t_per_event']
         return out.reshape(-1)
 
-    def _fill_from_fisher(self, geom_dict, eff_kwargs, cache):
+    def _fill_from_fisher(self, geom_dict, eff_kwargs, cache, keep=None, n=None):
         """All resolutions from one per-event covariance: 'energy' (sigma_E, GeV), 'zenith' (sigma_theta, rad),
-        'angular' (rad) and the covariance itself."""
+        'angular' (rad) and the covariance itself. keep, n: as in _resolution_per_event."""
         F, ev = self.fisher_loss.fisher_per_event(geom_dict, **eff_kwargs)
         names = list(self.fisher_loss.fisher_params)
         cov = covariance_from_fisher(F, names, ev['energy'])
         ie, iz = names.index('energy'), names.index('zenith')
-        cache['covariance'] = cov
-        cache['energy'] = torch.sqrt(cov[:, ie, ie].clamp_min(0.0))
-        cache['zenith'] = torch.sqrt(cov[:, iz, iz].clamp_min(0.0))
-        cache['angular'] = resolution_from_covariance(cov, names, ev['energy'], ev['zenith'], 'angular')
+        res = {'covariance': cov,
+               'energy': torch.sqrt(cov[:, ie, ie].clamp_min(0.0)),
+               'zenith': torch.sqrt(cov[:, iz, iz].clamp_min(0.0)),
+               'angular': resolution_from_covariance(cov, names, ev['energy'], ev['zenith'], 'angular')}
+        if keep is not None:
+            res = {k: _scatter(v, keep, n, float('nan')) for k, v in res.items()}
+        cache.update(res)
 
-    def _resolution_per_event(self, kind, geom_dict, eff_kwargs, cache):
+    def _resolution_per_event(self, kind, geom_dict, eff_kwargs, cache, keep=None, n=None):
         """(N,) per-event 'energy' (sigma_E, GeV) or 'angular' (rad) resolution, computed at most once per call.
 
         With a fisher_loss, also 'zenith' (sigma_theta, rad), and all come from a single Fisher evaluation.
+        keep (index tensor) and n: eff_kwargs holds only the events at keep out of the n; the others get NaN.
         """
         if kind not in cache:
-            if self.fisher_loss is not None:
-                self._fill_from_fisher(geom_dict, eff_kwargs, cache)
-                return cache[kind]
-            if kind not in self.resolution_losses:
-                self.resolution_losses[kind] = WeightedResolutionLoss(
-                    device=self.device, resolution_type=kind, fisher_info_params=['energy', 'zenith', 'azimuth'])
-            out = self.resolution_losses[kind](geom_dict, **eff_kwargs)
-            cache[kind] = out[f'{kind}_resolution_per_event'].reshape(-1)
+            if keep is not None and len(keep) == 0:
+                cache[kind] = torch.full((n,), float('nan'), device=self.device)
+            elif self.fisher_loss is not None:
+                self._fill_from_fisher(geom_dict, eff_kwargs, cache, keep, n)
+            else:
+                if kind not in self.resolution_losses:
+                    self.resolution_losses[kind] = WeightedResolutionLoss(
+                        device=self.device, resolution_type=kind, fisher_info_params=['energy', 'zenith', 'azimuth'])
+                out = self.resolution_losses[kind](geom_dict, **eff_kwargs)
+                res = out[f'{kind}_resolution_per_event'].reshape(-1)
+                cache[kind] = res if keep is None else _scatter(res, keep, n, float('nan'))
         return cache[kind]
 
     def __call__(self, geom_dict, **kwargs):
@@ -170,10 +176,11 @@ class AnalysisLoss(LossFunction):
         dataset_name           = kwargs.get('analysis_dataset_name', None) # :str
         batched_sim_weights    = kwargs.get('analysis_batched_sim_weights', True) # :bool, sim weights are precomputed for the whole batch and must be sliced to the subsample
         bin_chunk_size         = kwargs.get('analysis_bin_chunk_size', None) # :int, events per checkpointed chunk of the soft histogram (None = one pass)
-        resample_vertices      = kwargs.get('analysis_resample_vertices', False) # :bool, RangeSampler only: redraw each vertex on a disk fitted around the geometry for its direction
-        injection_scale        = kwargs.get('analysis_injection_scale', 1.5) # :float, disk radius / soft max distance of the modules from the track line
-        injection_softness     = kwargs.get('analysis_injection_softness', 20.0) # :float, m, softness of that maximum
+        resample_vertices      = kwargs.get('analysis_resample_vertices', False) # :bool, RangeSampler only: redraw each vertex on the sampler's injection_disk for the current geometry and its direction
         vertex_uniforms        = kwargs.get('analysis_vertex_uniforms', None) # :Tensor (N, 3), the vertex draws; set by the replay
+        radius_grad            = kwargs.get('analysis_injection_radius_grad', True) # :bool, let the geometry gradient through the injection-disk area in the sim weights
+        propagation_seed       = kwargs.get('analysis_propagation_seed', None) # :int, seed of the muon-propagation draws after resampled vertices; set by the replay
+        mask_unreached         = kwargs.get('analysis_mask_unreached', False) # :bool|'stopped', muon propagation only: events whose muon does not reach the detector get zero weight and skip the trigger and resolutions. True: stopped on the way or never within propagation_radius of an OM; 'stopped': stopped only
         exclude_flux_params    = kwargs.get('analysis_exclude_flux_params', None) or [] # :List[str], fixed at their true values: left out of the Fisher matrix (so neither constrained nor profiled over)
         precomputed_res        = kwargs.get('analysis_resolutions', None) # :Dict[str, Tensor (N_total,)], 'energy' (sigma_E, GeV) / 'zenith' (sigma_theta, rad) / 'angular' (rad) for the full event sample, e.g. from resolutions_by_event; skips the resolution computation
         event_index            = kwargs.get('event_index', None) # :Tensor (N,), positions of signal_event_params in the full sample; set by disjoint_batches
@@ -208,41 +215,87 @@ class AnalysisLoss(LossFunction):
         eff_kwargs['signal_event_params'] = signal_event_params
         replay_events = signal_event_params
 
-        # Keep energy and direction, redraw the vertex on a disk fitted around the geometry for each direction.
+        # Keep energy and direction; on every call, recompute each event's injection disk for the current geometry
+        # (RangeSampler.injection_disk: half the soft diameter of the strings seen along the direction, from
+        # string_xy and string_weights, + propagation_radius) and place the vertex on it. With adaptive_injection
+        # the events keep their own vertex uniforms, so the same events follow the geometry;
+        # analysis_resample_vertices draws fresh ones.
         # Only the disk area carries the geometry gradient (through the sim weights); the vertices are graph-free.
         injection_area = None
-        if resample_vertices:
-            if not hasattr(signal_sampler, 'place_vertices'):
+        adaptive_injection = getattr(signal_sampler, 'adaptive_injection', False)
+        if resample_vertices or adaptive_injection:
+            if not hasattr(signal_sampler, 'injection_disk'):
                 raise ValueError("analysis_resample_vertices needs a RangeSampler as signal_sampler")
-            points = geom_dict['points_3d']
-            point_w = None
-            if geom_dict.get('string_weights') is not None and geom_dict.get('string_xy') is not None:
-                point_w = PhotonCountTrigger.point_weights(points, geom_dict['string_xy'], geom_dict['string_weights'])
-            d = torch.stack([torch.as_tensor(e['direction']).reshape(3) for e in signal_event_params]).to(
-                device=points.device, dtype=points.dtype)
-            radius = fit_injection_radius(points, d, point_w, injection_scale, injection_softness)
-            injection_area = (math.pi * radius ** 2).to(self.device)            # m^2
+            d = torch.stack([torch.as_tensor(e['direction']).reshape(3) for e in signal_event_params])
             n_ev, dev = len(signal_event_params), signal_sampler.device
+            center, radius = signal_sampler.injection_disk(d, geom_dict)
+            if not radius_grad:
+                radius = radius.detach()
+            injection_area = (math.pi * radius ** 2).to(self.device)            # m^2
             if vertex_uniforms is None:
-                vertex_uniforms = torch.rand(n_ev, 3, dtype=torch.float64, device=dev)
-            energies = torch.stack([torch.as_tensor(e['energy']).reshape(-1)[0] for e in signal_event_params])
-            origin = torch.zeros(n_ev, 3, dtype=torch.float64, device=dev)
+                if resample_vertices or 'vertex_uniforms' not in signal_event_params[0]:
+                    vertex_uniforms = torch.rand(n_ev, 3, dtype=torch.float64, device=dev)
+                else:
+                    vertex_uniforms = torch.cat([torch.as_tensor(e['vertex_uniforms']).reshape(1, 3)
+                                                 for e in signal_event_params]).to(device=dev, dtype=torch.float64)
+            # The neutrino energy, as RangeSampler uses for the range extension.
+            energies = torch.stack([torch.as_tensor(neutrino_energy(e)).reshape(-1)[0] for e in signal_event_params])
             vertex, x_total = signal_sampler.place_vertices(
-                energies.to(device=dev, dtype=torch.float64), d.to(dev), origin, radius.to(dev), vertex_uniforms)
-            signal_event_params = [{**e, 'position': vertex[i:i + 1], 'column_depth': x_total[i:i + 1]}
+                energies.to(device=dev, dtype=torch.float64), d.to(device=dev, dtype=torch.float64),
+                center.to(device=dev, dtype=torch.float64), radius.to(dev), vertex_uniforms)
+            r_ev = radius.detach().to(device=dev, dtype=torch.float64)
+            # The new vertex is also where the muon starts (propagation below moves it again).
+            signal_event_params = [{**e, 'position': vertex[i:i + 1], 'column_depth': x_total[i:i + 1],
+                                    'injection_radius': r_ev[i:i + 1], 'vertex_uniforms': vertex_uniforms[i:i + 1],
+                                    **({'interaction_vertex': vertex[i:i + 1]} if 'interaction_vertex' in e else {})}
                                    for i, e in enumerate(signal_event_params)]
             eff_kwargs['signal_event_params'] = signal_event_params
             for key in PRECOMPUTED_PER_EVENT_KEYS:   # computed for the old vertices
                 eff_kwargs[key] = None
             precomputed_res = None
             sim_weights = None                       # recomputed below for the new vertices and disks
+
+        # RangeSampler muon propagation: on every call, so the muon stops near the current modules and leaves
+        # from the current vertex. It starts again from each event's 'interaction_vertex' and 'lepton_energy'.
+        # The seed lets the replay draw the same energies. Graph-free; the weights do not depend on it.
+        if getattr(signal_sampler, 'muon_propagation', False):
+            if propagation_seed is None:
+                propagation_seed = int(torch.randint(0, 2 ** 62, (1,)))
+            generator = torch.Generator(device=signal_sampler.device).manual_seed(propagation_seed)
+            signal_event_params = signal_sampler.propagate_muons(signal_event_params, geom_dict['points_3d'],
+                                                                 generator=generator)
+            eff_kwargs['signal_event_params'] = signal_event_params
+            for key in PRECOMPUTED_PER_EVENT_KEYS:   # computed for other muon positions and energies
+                eff_kwargs[key] = None
+            precomputed_res = None
         # Only precomputed sim weights are constants that may be replayed; computed ones can depend on the geometry.
         precomputed_sim_weights = sim_weights
         ev = {k: v.to(self.device) for k, v in event_arrays(signal_event_params, travel_direction=True).items()}
 
+        # Unreached muons: weight 0, and the trigger and resolutions only see the other events (eval_kwargs).
+        # They were still generated, so the sim weights below are computed with the whole batch as N_gen.
+        n_all, keep, eval_kwargs = len(signal_event_params), None, eff_kwargs
+        if mask_unreached:
+            if mask_unreached not in (True, 'stopped'):
+                raise ValueError(f"analysis_mask_unreached must be False, True or 'stopped', not {mask_unreached!r}")
+            flag = 'muon_stopped' if mask_unreached == 'stopped' else 'reached_detector'
+            if flag not in signal_event_params[0]:
+                raise ValueError("analysis_mask_unreached needs propagated muons: a RangeSampler with muon_propagation=True")
+            flags = torch.cat([torch.as_tensor(e[flag]).reshape(1) for e in signal_event_params]).to(self.device)
+            reached = ~flags if mask_unreached == 'stopped' else flags
+            keep = reached.nonzero().squeeze(1)
+            eval_kwargs = {**eff_kwargs, 'signal_event_params': [signal_event_params[i] for i in keep.tolist()],
+                           'num_events': len(keep)}
+            for key in PRECOMPUTED_PER_EVENT_KEYS:
+                if eval_kwargs.get(key) is not None:
+                    eval_kwargs[key] = eval_kwargs[key][keep.to(eval_kwargs[key].device)]
+
+        def resolution(kind):
+            return self._resolution_per_event(kind, geom_dict, eval_kwargs, res_cache, keep, n_all)
+
         gen = {}
         if signal_sampler is not None:
-            gen.update(generation_params(signal_sampler))
+            gen.update(generation_params(signal_sampler, ev))
             if hasattr(signal_sampler, 'cylinder'):
                 gen.update(cyl_radius=signal_sampler.cylinder.radius, cyl_height=signal_sampler.cylinder.height)
         gen.update(sim_weight_kwargs)
@@ -267,6 +320,8 @@ class AnalysisLoss(LossFunction):
 
         if perfect_efficiency:
             detector_effs = torch.ones_like(ev['energy'])
+            if keep is not None:
+                detector_effs = detector_effs * reached
         else:
             if trigger_override is not None:
                 trigger = self._make_trigger(trigger_override)
@@ -274,7 +329,12 @@ class AnalysisLoss(LossFunction):
                 if self.trigger_loss is None:
                     self.trigger_loss = TriggerLoss(device=self.device)
                 trigger = self.trigger_loss
-            detector_effs = self._detector_efficiency(trigger, geom_dict, eff_kwargs)
+            if keep is not None and len(keep) == 0:
+                detector_effs = torch.zeros_like(ev['energy'])
+            else:
+                detector_effs = self._detector_efficiency(trigger, geom_dict, eval_kwargs)
+                if keep is not None:
+                    detector_effs = _scatter(detector_effs, keep, n_all, 0.0)
 
         # One histogram axis per binning variable: log10(E) smeared by the energy resolution and/or
         # cos(zenith) smeared by the angular resolution, each in the units of its axis.
@@ -288,9 +348,10 @@ class AnalysisLoss(LossFunction):
             if var == 'energy':
                 E_min, E_max = gen.get('E_min', 1e2), gen.get('E_max', 1e8)
                 bin_edges[var] = torch.linspace(math.log10(E_min), math.log10(E_max), n + 1, device=self.device)
-                true_vals.append(torch.log10(ev['energy']))
-                sigma_E = self._resolution_per_event('energy', geom_dict, eff_kwargs, res_cache)
-                widths.append(sigma_E / (ev['energy'] * math.log(10)))
+                # Binned in the energy the light model sees (the muon after an inelastic conversion), as sigma_E is its resolution.
+                true_vals.append(torch.log10(ev['visible_energy']))
+                sigma_E = resolution('energy')
+                widths.append(sigma_E / (ev['visible_energy'] * math.log(10)))
             elif var == 'zenith':
                 # cos_range is in the sampler's travel convention, the events are in the arrival one.
                 c_lo, c_hi = gen.get('cos_range', (-1.0, 1.0))
@@ -298,11 +359,11 @@ class AnalysisLoss(LossFunction):
                 true_vals.append(ev['cos_zenith'])
                 if self.fisher_loss is not None:
                     # sigma(cos theta) = |sin theta| sigma_theta, from the zenith entry of the covariance.
-                    sigma_th = self._resolution_per_event('zenith', geom_dict, eff_kwargs, res_cache)
+                    sigma_th = resolution('zenith')
                     widths.append(sigma_th * torch.sin(ev['zenith']).abs())
                 else:
                     # Without the covariance, the full angular resolution stands in for sigma_theta.
-                    sigma_psi = self._resolution_per_event('angular', geom_dict, eff_kwargs, res_cache)
+                    sigma_psi = resolution('angular')
                     widths.append(sigma_psi * torch.sin(ev['zenith']))
             else:
                 raise ValueError(f"Unknown binning variable {var!r}; use 'energy' and/or 'zenith'")
@@ -311,12 +372,14 @@ class AnalysisLoss(LossFunction):
 
         selection = torch.ones_like(detector_effs)
         if energy_res_selection:
-            rel_res = self._resolution_per_event('energy', geom_dict, eff_kwargs, res_cache) / ev['energy']
+            rel_res = resolution('energy') / ev['visible_energy']
             # A singular per-event Fisher (NaN/inf) counts as unresolved and is cut.
             rel_res = torch.nan_to_num(rel_res, nan=1e6, posinf=1e6).clamp_min(1e-12)
             selection = torch.sigmoid((math.log(energy_res_threshold) - torch.log(rel_res)) / energy_res_softness)
 
         # w_i and dw_i/dphi_j; the flux gradients are constants, geometry enters via sim weights, efficiency, selection and resolution
+        # N_gen the sim weights were computed with: the batch, unless sim_weight_kwargs set it.
+        n_gen = n_all if precomputed_sim_weights is not None else (gen.get('n_gen') or n_all)
         acceptance = live_time * sim_weights * detector_effs * selection
         total_weights = acceptance * flux_weights
         # Excluded parameters get no dmu/dphi row: they are treated as known, so they drop out of the
@@ -349,6 +412,8 @@ class AnalysisLoss(LossFunction):
             replay['event_index'] = event_index
         if injection_area is not None:
             replay['analysis_vertex_uniforms'] = vertex_uniforms   # the same vertices again
+        if propagation_seed is not None:
+            replay['analysis_propagation_seed'] = propagation_seed  # the same propagated muons again
 
         out = {
             'analysis_mu': mu,
@@ -361,8 +426,11 @@ class AnalysisLoss(LossFunction):
             'analysis_replay': replay,
             # The events the *_per_event values belong to (the visualizer's vs-energy / vs-zenith plots
             # read them); the accumulator concatenates them over batches like the per-event values.
-            'resolution_params': [{'energy': e['energy'], 'zenith': e['zenith'], 'azimuth': e['azimuth']}
-                                  for e in signal_event_params],
+            'resolution_params': [{'energy': e['energy'], 'zenith': e['zenith'], 'azimuth': e['azimuth'],
+                                   **_energy_axes(e)} for e in signal_event_params],
+            # Detected-event rate (Hz) of each event as if it alone were generated (no selection): the expected
+            # count in an energy bin is live_time * sum(rate) / number of pooled events. Read by events_vs_energy.
+            'event_rate_per_event': (sim_weights * detector_effs * flux_weights).detach() * n_gen,
         }
         if 'energy' in binning_vars:
             out['energy_resolution_per_event'] = widths[binning_vars.index('energy')]
@@ -375,13 +443,15 @@ class AnalysisLoss(LossFunction):
             out['sigma_zenith_per_event'] = res_cache['zenith']        # radians
         if event_index is not None:
             out['event_index_per_event'] = event_index                 # for resolutions_by_event
+        if keep is not None:
+            out['reached_detector_per_event'] = reached.to(detector_effs.dtype)  # 1: kept, 0: masked out
         if injection_area is not None:
             # A_eff = T * P_int * A_inj * efficiency * selection, in m^2: the weight times the generation density.
             area = sim_weights * ranged_generation_density(ev['energy'], **gen) / M2_TO_CM2
             out['effective_area_per_event'] = area * detector_effs #* selection
             out['injection_area_per_event'] = injection_area
-            out['effective_area_params'] = [{'energy': e['energy'], 'zenith': e['zenith'], 'azimuth': e['azimuth'],
-                                             'position': e['position']} for e in signal_event_params]
+            out['effective_area_params'] = [{'energy': neutrino_energy(e), 'zenith': e['zenith'], 'azimuth': e['azimuth'],
+                                             'position': e['position'], **_energy_axes(e)} for e in signal_event_params]
         return out
 
     def fisher_head(self, mu, grad_mu, param_names, **kwargs):
