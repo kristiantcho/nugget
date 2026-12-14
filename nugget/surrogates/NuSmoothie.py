@@ -2,6 +2,7 @@ from nugget.surrogates.base_surrogate import Surrogate
 from nugget.surrogates.HitClassifier import HitClassifier
 from nugget.surrogates.FlowMatchLY import FlowMatchLY
 from nugget.surrogates.FlowMatchATime import FlowMatchATime
+from nugget.surrogates.FlowMatchReco import PulseSimulator
 import contextlib
 import torch
 from torch.utils.checkpoint import checkpoint as _checkpoint
@@ -885,6 +886,39 @@ class NuSmoothie(Surrogate):
                 i += 1
             out.append(rows)
         return out
+
+    @staticmethod
+    def patd_to_pulses(patd, pmts_per_point=1, rng=None, pulse_params=None):
+        """PATD dict(s) -> per opt_point list of (charge, time) pulses via PulseSimulator.
+
+        Each dict is one PMT, and every ``pmts_per_point`` consecutive dicts are one
+        opt_point (K after pmt_mode='split'). A pmt_mode='sum' dict has lost its PMT
+        labels, so merging and saturation then act on the whole OM. A list of such lists
+        (sample_response_batched(as_patd=True)) gives one list per event.
+        """
+        if isinstance(patd, dict):
+            patd = [patd]
+        rng = np.random.default_rng(rng)
+        sim = PulseSimulator(**(pulse_params or {}))
+        if patd and isinstance(patd[0], (list, tuple)):
+            return [NuSmoothie.patd_to_pulses(ev, pmts_per_point, rng, sim.params)
+                    for ev in patd]
+        k = int(pmts_per_point)
+        if len(patd) % k:
+            raise ValueError(f"{len(patd)} dicts do not split into points of {k} PMTs")
+        n_pts = len(patd) // k
+        if n_pts == 0:
+            return []
+        ts = [torch.as_tensor(d['hit_times']).reshape(-1) for d in patd]
+        t = torch.cat(ts).detach().to('cpu', torch.float64).numpy()
+        lab = np.repeat(np.arange(len(ts)), [x.numel() for x in ts])
+        lab, t, q = sim(lab, t, rng)
+        pt = lab // k
+        order = np.lexsort((t, pt))          # time-ordered within each point
+        pt, t, q = pt[order], t[order], q[order]
+        cuts = np.cumsum(np.bincount(pt, minlength=n_pts))[:-1]
+        return [list(zip(qq.tolist(), tt.tolist()))
+                for qq, tt in zip(np.split(q, cuts), np.split(t, cuts))]
 
     # ------------------------------------------------------------------
     # densities, for likelihood and Fisher work

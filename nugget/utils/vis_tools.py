@@ -15,7 +15,7 @@ import os # Added for file management
 import tempfile # Added for temporary directory management
 import glob # Added for file pattern matching
 import shutil # Added for directory operations
-
+from matplotlib.ticker import LogLocator, LogFormatterMathtext, NullLocator
 # IPython is optional. In some HPC/CLI environments, importing IPython can fail
 # due to missing native runtime symbols (e.g. sqlite/libstdc++ ABI issues).
 try:
@@ -133,6 +133,7 @@ class Visualizer:
     PLOT_ENERGY_RESOLUTION_VS_ENERGY = "energy_resolution_vs_energy"
     PLOT_POINTSOURCE_FOM_VS_ENERGY = "pointsource_fom_vs_energy"
     PLOT_EFFECTIVE_AREA_VS_ENERGY = "effective_area_vs_energy"
+    PLOT_EVENTS_VS_ENERGY = "events_vs_energy"
     PLOT_LOSS_COMPONENTS = "loss_components"
     PLOT_UW_LOSS_COMPONENTS = "uw_loss_components"
     PLOT_LLR_HISTOGRAM_POINTS = "llr_histogram_points"
@@ -186,6 +187,9 @@ class Visualizer:
         self._angular_resolution_per_event_history = {}
         # Same for the energy resolution, from energy_resolution_per_event.
         self._energy_resolution_per_event_history = {}
+        # vs-energy plots: {key: (iteration, bin edges, binned values)} of the first iteration seen,
+        # drawn in grey under the current ones; a run restarting at an earlier iteration replaces it.
+        self._initial_energy_bins = {}
         # History of the (weighted) average per-string mean distance to its 5 nearest
         # neighbours, accumulated across iterations for the 'nn_distance_history' plot.
         # Keyed by iteration (see the iteration-dict rationale on the detector
@@ -282,6 +286,150 @@ class Visualizer:
         ax.set_xlabel(name if has_value else rf'$\Delta$ {name}')
         ax.set_ylabel(r'$-2\,\Delta \ln L$')
         ax.grid(True, alpha=0.3)
+
+    @staticmethod
+    def _event_energies(event_params, axis=None):
+        """Per-event energies (GeV) for the vs-energy plots. axis: 'neutrino', 'muon' (at the detector) or
+        None (the params' 'energy'); params without that key fall back to 'energy'."""
+        key = {'neutrino': 'neutrino_energy', 'muon': 'muon_energy'}.get(axis, 'energy')
+        out = []
+        for p in event_params:
+            if isinstance(p, dict) and 'energy' in p:
+                e = p.get(key, p['energy'])
+                out.append(float(torch.as_tensor(e).detach().reshape(-1)[0].cpu()) if torch.is_tensor(e)
+                           else float(np.asarray(e).reshape(-1)[0]))
+        return np.array(out, dtype=float)
+
+    @staticmethod
+    def _energy_axis_label(axis=None, log10=False):
+        name = {'neutrino': r'$E_\nu$', 'muon': r'$E_\mu$ at detector'}.get(axis, 'Energy')
+        return f'log$_{{10}}$({name} / GeV)' if log10 else f'{name} (GeV)'
+
+    @staticmethod
+    def _ci_band_label(stat, percentiles=None, level=None):
+        if stat == 'mean':
+            return 'Mean ± 2σ'
+        q_lo, q_hi = 16.0, 84.0
+        try:
+            if percentiles is not None and len(percentiles) == 2:
+                q_lo, q_hi = sorted(float(q) for q in percentiles)
+            elif level is not None:
+                alpha = 0.5 * (1.0 - float(np.clip(float(level), 0.0, 1.0)))
+                q_lo, q_hi = 100.0 * alpha, 100.0 * (1.0 - alpha)
+        except Exception:
+            q_lo, q_hi = 16.0, 84.0
+        return f"Residual band (p{q_lo:g}-p{q_hi:g})"
+
+    @staticmethod
+    def _efficiency_weights(kwargs, n):
+        """Per-event detector efficiencies as weights for the vs-energy statistics, or None if unavailable."""
+        eff = kwargs.get('detector_efficiency_per_event', None)
+        if eff is None:
+            print("Warning: weight_by_efficiency needs 'detector_efficiency_per_event'; using unweighted statistics")
+            return None
+        w = (eff.detach().cpu().numpy() if torch.is_tensor(eff) else np.asarray(eff)).astype(float).reshape(-1)
+        if len(w) != n:
+            print(f"Warning: {len(w)} detector efficiencies for {n} events; using unweighted statistics")
+            return None
+        return w
+
+    @staticmethod
+    def _weighted_percentile(vals, weights, q):
+        """Percentile q (0-100) of vals with weights (np.nanpercentile if weights is None)."""
+        vals = np.asarray(vals, dtype=float)
+        if weights is None:
+            return float(np.nanpercentile(vals, q))
+        w = np.asarray(weights, dtype=float)
+        ok = np.isfinite(vals) & np.isfinite(w) & (w > 0)
+        if not np.any(ok):
+            return np.nan
+        order = np.argsort(vals[ok])
+        v, w = vals[ok][order], w[ok][order]
+        cdf = (np.cumsum(w) - 0.5 * w) / w.sum()
+        return float(np.interp(q / 100.0, cdf, v))
+
+    @classmethod
+    def _weighted_center(cls, vals, weights, stat):
+        """(center, spread): weighted mean and std for stat='mean', weighted median and NaN otherwise."""
+        vals = np.asarray(vals, dtype=float)
+        if weights is None:
+            if stat == 'mean':
+                return float(np.nanmean(vals)), float(np.nanstd(vals))
+            return float(np.nanmedian(vals)), np.nan
+        if stat != 'mean':
+            return cls._weighted_percentile(vals, weights, 50.0), np.nan
+        w = np.asarray(weights, dtype=float)
+        ok = np.isfinite(vals) & np.isfinite(w)
+        if w[ok].sum() <= 0:
+            return np.nan, np.nan
+        mean = float(np.average(vals[ok], weights=w[ok]))
+        return mean, float(np.sqrt(np.average((vals[ok] - mean) ** 2, weights=w[ok])))
+
+    def _draw_initial_energy_bins(self, ax, key, iteration, edges, values, bar_style,
+                                  log10_x=False, positive=False, show=True):
+        """Store the first iteration's binned values for key; on later iterations draw them in grey
+        (bars or dashed line) under the current ones. Edges in GeV."""
+        it = -1 if iteration is None else int(iteration)
+        stored = self._initial_energy_bins.get(key)
+        if stored is None or it <= stored[0]:
+            self._initial_energy_bins[key] = (it, np.asarray(edges, dtype=float).copy(),
+                                              np.asarray(values, dtype=float).copy())
+            return
+        if not show:
+            return
+        _, e0, v0 = stored
+        c0 = np.sqrt(e0[:-1] * e0[1:])
+        if log10_x:
+            e0, c0 = np.log10(e0), np.log10(c0)
+        if bar_style:
+            self._draw_energy_bars(ax, e0, c0, v0, label='Initial geometry', color='0.6',
+                                   positive=positive, zorder=2)
+        else:
+            ok = np.isfinite(v0) & ((v0 > 0) if positive else True)
+            ax.plot(c0[ok], v0[ok], 'o--', color='0.6', linewidth=1.5, markersize=5,
+                    label='Initial geometry', zorder=1)
+
+    @staticmethod
+    def _decade_energy_xaxis(ax):
+        """Log energy x-axis with ticks only at the decades, labelled 10^n, and no minor ticks."""
+        
+        ax.set_xscale('log')
+        ax.xaxis.set_major_locator(LogLocator(base=10, subs=(1.0,), numticks=50))
+        ax.xaxis.set_major_formatter(LogFormatterMathtext(base=10))
+        ax.xaxis.set_minor_locator(NullLocator())
+
+    @staticmethod
+    def _draw_energy_bars(ax, edges, centers, values, lower=None, upper=None, yerr=None,
+                          label=None, band_label=None, color='C0', positive=False, zorder=3):
+        """Per-bin values as horizontal bars spanning each bin (edges, centers in plot x units); lower/upper
+        as shaded boxes, yerr as error bars at the centers. positive: drop non-positive values (log y)."""
+        values = np.asarray(values, dtype=float)
+        lo, hi = np.asarray(edges[:-1], dtype=float), np.asarray(edges[1:], dtype=float)
+        ok = np.isfinite(values) & ((values > 0) if positive else True)
+        if not np.any(ok):
+            return
+        # Histogram outline as one Line2D (so legend loc='best' avoids it): adjacent bins are joined by
+        # vertical steps; an empty bin breaks the line.
+        xs, ys = [], []
+        for i in range(len(values)):
+            if not ok[i]:
+                continue
+            if xs and not ok[i - 1]:
+                xs.append(np.nan); ys.append(np.nan)
+            xs += [lo[i], hi[i]]; ys += [values[i], values[i]]
+        ax.plot(xs, ys, color=color, linewidth=2.5, label=label, zorder=zorder)
+        if lower is not None and upper is not None:
+            lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+            band = ok & np.isfinite(lower) & np.isfinite(upper) & ((lower > 0) if positive else True)
+            if np.any(band):
+                ax.bar(lo[band], (upper - lower)[band], width=(hi - lo)[band], bottom=lower[band], align='edge',
+                       color=color, alpha=0.2, linewidth=0, label=band_label, zorder=1)
+        if yerr is not None:
+            yerr = np.asarray(yerr, dtype=float)
+            err = ok & np.isfinite(yerr)
+            if np.any(err):
+                ax.errorbar(np.asarray(centers, dtype=float)[err], values[err], yerr=yerr[err], fmt='none',
+                            ecolor=color, elinewidth=1.5, capsize=3, zorder=2)
 
     @staticmethod
     def _compute_fom_from_resolution(values, min_resolution=1e-12):
@@ -6330,7 +6478,7 @@ class Visualizer:
             # Recorded against the actual optimizer iteration number (see the `it` loop
             # variable / vis_kwargs['iteration'] in Optimizer.optimize), not call order,
             # so gaps from vis_freq skipping and NaN-revert overwrites are both handled correctly.
-            detector_efficiencies = kwargs.get('detector_efficiencies', None)
+            detector_efficiencies = kwargs.get('detector_efficiency_per_event', None)
 
             if detector_efficiencies is not None and iteration is not None:
                 if isinstance(detector_efficiencies, torch.Tensor):
@@ -6351,7 +6499,7 @@ class Visualizer:
                 ax.set_ylabel('Mean Detector Efficiency')
                 ax.grid(True, alpha=0.3)
             else:
-                ax.text(0.5, 0.5, "Detector efficiency history not available\n(Pass 'detector_efficiencies' in kwargs)",
+                ax.text(0.5, 0.5, "Detector efficiency history not available\n(Pass 'detector_efficiency_per_event' in kwargs)",
                       ha='center', va='center', transform=ax.transAxes)
 
         elif plot_type == self.PLOT_EFFECTIVE_AREA_HISTORY:
@@ -6968,6 +7116,13 @@ class Visualizer:
             resolution_logy = bool(kwargs.get('resolution_logy_angular', kwargs.get('resolution_logy_vs_energy', False)))
             min_ang_res = kwargs.get('min_angular_resolution', None)
             max_ang_res = kwargs.get('max_angular_resolution', None)
+            # energy_axis: 'neutrino' | 'muon' (at the detector) | None (the params' 'energy');
+            # energy_plot_style: 'line' (default) | 'bars' (one bar per energy bin).
+            energy_axis = kwargs.get('energy_axis', None)
+            bar_style = kwargs.get('energy_plot_style', 'line') == 'bars'
+            # weight_by_efficiency: per-bin mean/median/band weighted by detector_efficiency_per_event.
+            weight_by_eff = bool(kwargs.get('weight_by_efficiency', False))
+            show_initial = bool(kwargs.get('show_initial_geometry', True))  # grey bins of the first iteration seen
 
             if resolution_per_event is not None and signal_event_params is not None:
                 # Convert to numpy
@@ -6977,21 +7132,14 @@ class Visualizer:
                     res_values = np.array(resolution_per_event).flatten()
 
                 # Extract energy values from event parameters
-                energy_values = []
-                for event_params in signal_event_params:
-                    if isinstance(event_params, dict) and 'energy' in event_params:
-                        energy = event_params['energy']
-                        if isinstance(energy, torch.Tensor):
-                            energy_values.append(energy.detach().cpu().item())
-                        else:
-                            energy_values.append(float(energy))
-
-                energy_values = np.array(energy_values)
+                energy_values = self._event_energies(signal_event_params, energy_axis)
+                w_values = self._efficiency_weights(kwargs, len(res_values)) if weight_by_eff else None
 
                 # Filter out NaN/Inf and non-positive energy values
                 valid_mask = np.isfinite(res_values) & np.isfinite(energy_values) & (energy_values > 0)
                 res_values = res_values[valid_mask]
                 energy_values = energy_values[valid_mask]
+                w_values = None if w_values is None else w_values[valid_mask]
 
                 if energy_range is not None and len(energy_range) == 2:
                     try:
@@ -7001,6 +7149,7 @@ class Visualizer:
                         range_mask = (energy_values >= emin) & (energy_values <= emax)
                         res_values = res_values[range_mask]
                         energy_values = energy_values[range_mask]
+                        w_values = None if w_values is None else w_values[range_mask]
                     except Exception:
                         pass
 
@@ -7008,6 +7157,7 @@ class Visualizer:
                     pos_mask = np.array(res_values) > 0
                     res_values = np.array(res_values)[pos_mask]
                     energy_values = np.array(energy_values)[pos_mask]
+                    w_values = None if w_values is None else w_values[pos_mask]
 
                 if len(res_values) > 0 and len(energy_values) > 0:
                     # Create logarithmic bins for energy
@@ -7027,6 +7177,7 @@ class Visualizer:
                         mask = (energy_values >= bin_edges[i]) & (energy_values < bin_edges[i+1])
                         if mask.sum() > 0:
                             vals = np.array(res_values[mask], dtype=float)
+                            wts = None if w_values is None else w_values[mask]
                             if resolution_use_fom:
                                 center_val, fom_err = self._compute_fom_from_resolution(
                                     vals,
@@ -7041,13 +7192,11 @@ class Visualizer:
                                     band_lower.append(np.nan)
                                     band_upper.append(np.nan)
                             elif resolution_stat == 'mean':
-                                center_val = float(np.nanmean(vals))
-                                spread_val = float(np.nanstd(vals))
+                                center_val, spread_val = self._weighted_center(vals, wts, 'mean')
                                 bin_medians.append(center_val)
                                 fom_errors.append(np.nan)
                             else:
-                                center_val = float(np.nanmedian(vals))
-                                spread_val = np.nan
+                                center_val, spread_val = self._weighted_center(vals, wts, 'median')
                                 bin_medians.append(center_val)
                                 fom_errors.append(np.nan)
                             if (not resolution_use_fom) and show_resolution_ci:
@@ -7084,8 +7233,8 @@ class Visualizer:
                                     if q_hi < q_lo:
                                         q_lo, q_hi = q_hi, q_lo
                                     resid = vals - center_val
-                                    band_lower.append(center_val + np.nanpercentile(resid, q_lo))
-                                    band_upper.append(center_val + np.nanpercentile(resid, q_hi))
+                                    band_lower.append(center_val + self._weighted_percentile(resid, wts, q_lo))
+                                    band_upper.append(center_val + self._weighted_percentile(resid, wts, q_hi))
                             else:
                                 if not resolution_use_fom:
                                     band_lower.append(np.nan)
@@ -7129,8 +7278,23 @@ class Visualizer:
                     # print(fom_errors)
                     # Plot mean line vs log10(energy)
                     valid_bins = np.isfinite(bin_medians)
-                    x_plot = np.log10(bin_centers)
-                    if resolution_use_fom:
+                    x_plot = bin_centers
+                    self._draw_initial_energy_bins(
+                        ax, (plot_type, resolution_stat, energy_axis, weight_by_eff),
+                        iteration, bin_edges, bin_medians, bar_style, log10_x=False, positive=resolution_logy, show=show_initial)
+                    if w_values is not None:
+                        ax.text(0.02, 0.02, 'weighted by detector efficiency', transform=ax.transAxes, fontsize=8, color='0.3')
+                    if bar_style:
+                        band = (not resolution_use_fom) and show_resolution_ci
+                        self._draw_energy_bars(
+                            ax, bin_edges, x_plot, bin_medians,
+                            lower=ci_lower if band else None, upper=ci_upper if band else None,
+                            yerr=fom_errors if resolution_use_fom else None,
+                            label=('FOM' if resolution_use_fom else ('Mean' if resolution_stat == 'mean' else 'Median')),
+                            band_label=self._ci_band_label(resolution_stat, resolution_ci_percentiles, resolution_ci_level),
+                            positive=resolution_logy,
+                        )
+                    elif resolution_use_fom:
                         valid_err = valid_bins & np.isfinite(fom_errors)
                         if np.any(valid_err):
                             ax.errorbar(
@@ -7199,7 +7363,7 @@ class Visualizer:
                                 label='_nolegend_',
                                 zorder=1,
                             )
-                    if not resolution_use_fom:
+                    if not resolution_use_fom and not bar_style:
                         ax.plot(
                             x_plot[valid_bins],
                             bin_medians[valid_bins],
@@ -7219,9 +7383,10 @@ class Visualizer:
                         except Exception:
                             pass
 
-                    ax.set_xlabel('log$_{10}$(Energy / GeV)', fontsize=10)
+                    ax.set_xlabel(self._energy_axis_label(energy_axis), fontsize=10)
+                    self._decade_energy_xaxis(ax)
                     ax.set_ylabel('FOM (rad$^{-1}$)' if resolution_use_fom else 'Angular Resolution (radians)', fontsize=10)
-                    ax.set_title('Angular FOM vs log$_{10}$(Energy)' if resolution_use_fom else 'Angular Resolution vs log$_{10}$(Energy)', fontsize=12)
+                    ax.set_title('Angular FOM vs Energy' if resolution_use_fom else 'Angular Resolution vs Energy', fontsize=12)
                     ax.grid(True, alpha=0.3)
                     ax.legend()
 
@@ -7337,7 +7502,7 @@ class Visualizer:
                     valid_bins = np.isfinite(bin_fom)
                     if resolution_logy:
                         valid_bins = valid_bins & (bin_fom > 0)
-                    x_plot = np.log10(bin_centers)
+                    x_plot = bin_centers
 
                     valid_err = valid_bins & np.isfinite(bin_fom_err)
                     if np.any(valid_err):
@@ -7361,9 +7526,10 @@ class Visualizer:
                             label='Pointsource FoM',
                         )
 
-                    ax.set_xlabel('log$_{10}$(Energy / GeV)', fontsize=10)
+                    ax.set_xlabel('Energy (GeV)', fontsize=10)
+                    self._decade_energy_xaxis(ax)
                     ax.set_ylabel('Pointsource FoM', fontsize=10)
-                    ax.set_title('Pointsource FoM vs log$_{10}$(Energy)', fontsize=12)
+                    ax.set_title('Pointsource FoM vs Energy', fontsize=12)
                     ax.grid(True, alpha=0.3)
                     if resolution_logy:
                         ax.set_yscale('log')
@@ -7409,6 +7575,10 @@ class Visualizer:
             # Dedicated to this plot only: does not fall back to the generic
             # 'resolution_logy' or to the angular/energy-resolution/FoM plots' keys.
             resolution_logy = bool(kwargs.get('effective_area_logy', False))
+            # A_eff is a function of the neutrino energy: energy_axis defaults to 'neutrino' here.
+            energy_axis = kwargs.get('energy_axis', 'neutrino')
+            bar_style = kwargs.get('energy_plot_style', 'line') == 'bars'
+            show_initial = bool(kwargs.get('show_initial_geometry', True))  # grey bins of the first iteration seen
 
             if effective_area_per_event is not None and signal_event_params is not None:
                 if isinstance(effective_area_per_event, torch.Tensor):
@@ -7416,15 +7586,7 @@ class Visualizer:
                 else:
                     aeff_values = np.array(effective_area_per_event).flatten()
 
-                energy_values = []
-                for event_params in signal_event_params:
-                    if isinstance(event_params, dict) and 'energy' in event_params:
-                        energy = event_params['energy']
-                        if isinstance(energy, torch.Tensor):
-                            energy_values.append(energy.detach().cpu().item())
-                        else:
-                            energy_values.append(float(energy))
-                energy_values = np.array(energy_values)
+                energy_values = self._event_energies(signal_event_params, energy_axis)
 
                 n = min(len(aeff_values), len(energy_values))
                 if n > 0:
@@ -7552,20 +7714,32 @@ class Visualizer:
                             #     zorder=1,
                             # )
 
-                    ax.plot(
-                        bin_centers[valid_bins],
-                        bin_medians[valid_bins],
-                        'o-',
-                        linewidth=2,
-                        markersize=8,
-                        label=('Mean' if resolution_stat == 'mean' else 'Median'),
-                        color='orange',
-                    )
+                    self._draw_initial_energy_bins(ax, (plot_type, resolution_stat, energy_axis), iteration, bin_edges,
+                                                   bin_medians, bar_style, positive=resolution_logy, show=show_initial)
+                    if bar_style:
+                        self._draw_energy_bars(
+                            ax, bin_edges, bin_centers, bin_medians,
+                            lower=band_lower if show_resolution_ci else None,
+                            upper=band_upper if show_resolution_ci else None,
+                            label=('Mean' if resolution_stat == 'mean' else 'Median'),
+                            band_label=self._ci_band_label(resolution_stat, resolution_ci_percentiles, resolution_ci_level),
+                            color='orange', positive=resolution_logy,
+                        )
+                    else:
+                        ax.plot(
+                            bin_centers[valid_bins],
+                            bin_medians[valid_bins],
+                            'o-',
+                            linewidth=2,
+                            markersize=8,
+                            label=('Mean' if resolution_stat == 'mean' else 'Median'),
+                            color='orange',
+                        )
 
-                    ax.set_xlabel('Energy (GeV)', fontsize=10)
+                    ax.set_xlabel(self._energy_axis_label(energy_axis), fontsize=10)
                     ax.set_ylabel('Effective Area (m$^2$)', fontsize=10)
                     ax.set_title('Effective Area vs Energy', fontsize=12)
-                    ax.set_xscale('log')
+                    self._decade_energy_xaxis(ax)
                     if resolution_logy:
                         ax.set_yscale('log')
                     ax.grid(True, alpha=0.3, which='both')
@@ -7601,6 +7775,11 @@ class Visualizer:
             # 'resolution_logy' or to the angular-resolution/FoM/effective-area
             # plots' keys.
             resolution_logy = bool(kwargs.get('resolution_logy_energy', False))
+            energy_axis = kwargs.get('energy_axis', None)  # 'neutrino' | 'muon' | None (the params' 'energy')
+            bar_style = kwargs.get('energy_plot_style', 'line') == 'bars'
+            # weight_by_efficiency: per-bin mean/median/band weighted by detector_efficiency_per_event.
+            weight_by_eff = bool(kwargs.get('weight_by_efficiency', False))
+            show_initial = bool(kwargs.get('show_initial_geometry', True))  # grey bins of the first iteration seen
 
             if resolution_per_event is not None and signal_event_params is not None:
                 # Convert to numpy
@@ -7614,21 +7793,14 @@ class Visualizer:
                     use_relative_energy = True
 
                 # Extract energy values from event parameters
-                energy_values = []
-                for event_params in signal_event_params:
-                    if isinstance(event_params, dict) and 'energy' in event_params:
-                        energy = event_params['energy']
-                        if isinstance(energy, torch.Tensor):
-                            energy_values.append(energy.detach().cpu().item())
-                        else:
-                            energy_values.append(float(energy))
-                
-                energy_values = np.array(energy_values)
-                
+                energy_values = self._event_energies(signal_event_params, energy_axis)
+                w_values = self._efficiency_weights(kwargs, len(res_values)) if weight_by_eff else None
+
                 # Filter out NaN/Inf values
-                valid_mask = np.isfinite(res_values) & np.isfinite(energy_values)
+                valid_mask = np.isfinite(res_values) & np.isfinite(energy_values) & (energy_values > 0)
                 res_values = res_values[valid_mask]
                 energy_values = energy_values[valid_mask]
+                w_values = None if w_values is None else w_values[valid_mask]
 
                 if energy_range is not None and len(energy_range) == 2:
                     try:
@@ -7638,6 +7810,7 @@ class Visualizer:
                         range_mask = (energy_values >= emin) & (energy_values <= emax)
                         res_values = res_values[range_mask]
                         energy_values = energy_values[range_mask]
+                        w_values = None if w_values is None else w_values[range_mask]
                     except Exception:
                         pass
 
@@ -7645,6 +7818,7 @@ class Visualizer:
                     pos_mask = np.array(res_values) > 0
                     res_values = np.array(res_values)[pos_mask]
                     energy_values = np.array(energy_values)[pos_mask]
+                    w_values = None if w_values is None else w_values[pos_mask]
                 
                 if len(res_values) > 0 and len(energy_values) > 0:
                     # Create logarithmic bins for energy
@@ -7664,6 +7838,7 @@ class Visualizer:
                         mask = (energy_values >= bin_edges[i]) & (energy_values < bin_edges[i+1])
                         if mask.sum() > 0:
                             vals = np.array(res_values[mask], dtype=float)
+                            wts = None if w_values is None else w_values[mask]
                             if resolution_use_fom:
                                 center_val, fom_err = self._compute_fom_from_resolution(
                                     vals,
@@ -7678,13 +7853,11 @@ class Visualizer:
                                     band_lower.append(np.nan)
                                     band_upper.append(np.nan)
                             elif resolution_stat == 'mean':
-                                center_val = float(np.nanmean(vals))
-                                spread_val = float(np.nanstd(vals))
+                                center_val, spread_val = self._weighted_center(vals, wts, 'mean')
                                 bin_medians.append(center_val)
                                 fom_errors.append(np.nan)
                             else:
-                                center_val = float(np.nanmedian(vals))
-                                spread_val = np.nan
+                                center_val, spread_val = self._weighted_center(vals, wts, 'median')
                                 bin_medians.append(center_val)
                                 fom_errors.append(np.nan)
                             if (not resolution_use_fom) and show_resolution_ci:
@@ -7715,8 +7888,8 @@ class Visualizer:
                                     if q_hi < q_lo:
                                         q_lo, q_hi = q_hi, q_lo
                                     resid = vals - center_val
-                                    band_lower.append(center_val + np.nanpercentile(resid, q_lo))
-                                    band_upper.append(center_val + np.nanpercentile(resid, q_hi))
+                                    band_lower.append(center_val + self._weighted_percentile(resid, wts, q_lo))
+                                    band_upper.append(center_val + self._weighted_percentile(resid, wts, q_hi))
                             else:
                                 if not resolution_use_fom:
                                     band_lower.append(np.nan)
@@ -7742,7 +7915,22 @@ class Visualizer:
                     valid_bins = np.isfinite(bin_medians)
                     if resolution_logy:
                         valid_bins = valid_bins & (np.array(bin_medians) > 0)
-                    if resolution_use_fom:
+                    self._draw_initial_energy_bins(
+                        ax, (plot_type, resolution_stat, energy_axis, weight_by_eff, use_relative_energy),
+                        iteration, bin_edges, bin_medians, bar_style, log10_x=False, positive=resolution_logy, show=show_initial)
+                    if w_values is not None:
+                        ax.text(0.02, 0.02, 'weighted by detector efficiency', transform=ax.transAxes, fontsize=8, color='0.3')
+                    if bar_style:
+                        band = (not resolution_use_fom) and show_resolution_ci
+                        self._draw_energy_bars(
+                            ax, bin_edges, bin_centers, bin_medians,
+                            lower=ci_lower if band else None, upper=ci_upper if band else None,
+                            yerr=fom_errors if resolution_use_fom else None,
+                            label=('FOM' if resolution_use_fom else ('Mean' if resolution_stat == 'mean' else 'Median')),
+                            band_label=self._ci_band_label(resolution_stat, resolution_ci_percentiles, resolution_ci_level),
+                            positive=resolution_logy,
+                        )
+                    elif resolution_use_fom:
                         valid_err = valid_bins & np.isfinite(fom_errors)
                         if np.any(valid_err):
                             ax.errorbar(
@@ -7798,7 +7986,7 @@ class Visualizer:
                                 label=str(ci_label),
                                 zorder=1,
                             )
-                    if not resolution_use_fom:
+                    if not resolution_use_fom and not bar_style:
                         ax.plot(
                             bin_centers[valid_bins],
                             bin_medians[valid_bins],
@@ -7808,7 +7996,7 @@ class Visualizer:
                             label=('Mean' if resolution_stat == 'mean' else 'Median'),
                         )
                     
-                    ax.set_xlabel('Energy (GeV)', fontsize=10)
+                    ax.set_xlabel(self._energy_axis_label(energy_axis), fontsize=10)
                     if resolution_use_fom:
                         ax.set_ylabel('FOM (dimensionless)' if use_relative_energy else 'FOM (GeV$^{-1}$)', fontsize=10)
                         ax.set_title('Energy FOM vs Energy', fontsize=12)
@@ -7819,7 +8007,7 @@ class Visualizer:
                         ax.set_ylabel('Energy Resolution (GeV)', fontsize=10)
                         ax.set_title(f'Energy Resolution vs Energy', fontsize=12)
                     
-                    ax.set_xscale('log')
+                    self._decade_energy_xaxis(ax)
                     if resolution_logy:
                         ax.set_yscale('log')
                     ax.grid(True, alpha=0.3, which='both')
@@ -7831,6 +8019,79 @@ class Visualizer:
                 ax.text(0.5, 0.5, 'Data not available\nProvide resolution_per_event and signal_event_params', 
                        ha='center', va='center', transform=ax.transAxes, fontsize=12)
         
+        elif plot_type == self.PLOT_EVENTS_VS_ENERGY:
+            # Expected detected events per energy bin over events_live_time (s, default 10 yr):
+            # live_time * sum(event_rate_per_event) / number of events, with the rates from AnalysisLoss
+            # (sim weight * N_gen * detector efficiency * total flux, in Hz). Pooled batches are
+            # normalised by the pooled count, so repeats need no extra scaling.
+            #   energy_axis: 'neutrino' (default) | 'muon' (at the detector) | None (the params' 'energy')
+            #   energy_plot_style: 'bars' (default) | 'line'
+            #   events_with_selection: also multiply by selection_efficiency_per_event (default False)
+            #   events_logy (default True); show_resolution_ci: MC statistical errors per bin
+            rates = kwargs.get('event_rate_per_event', None)
+            event_params = kwargs.get('resolution_params', None) or kwargs.get('effective_area_params', None)
+            live_time = float(kwargs.get('events_live_time', 10 * 365.25 * 24 * 3600))
+            years = live_time / (365.25 * 24 * 3600)
+            n_bins = kwargs.get('n_energy_bins', 10)
+            energy_range = kwargs.get('energy_range', None)
+            energy_axis = kwargs.get('energy_axis', 'neutrino')
+            bar_style = kwargs.get('energy_plot_style', 'bars') == 'bars'
+            show_initial = bool(kwargs.get('show_initial_geometry', True))  # grey bins of the first iteration seen
+            events_logy = bool(kwargs.get('events_logy', True))
+            show_errors = bool(kwargs.get('show_resolution_ci', False))
+
+            if rates is not None and event_params:
+                to_np = lambda x: (x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)).astype(float).reshape(-1)
+                rate_values = to_np(rates)
+                selection = kwargs.get('selection_efficiency_per_event', None)
+                if kwargs.get('events_with_selection', False) and selection is not None:
+                    rate_values = rate_values * to_np(selection)
+                energy_values = self._event_energies(event_params, energy_axis)
+                n = min(len(rate_values), len(energy_values))
+                rate_values, energy_values = rate_values[:n], energy_values[:n]
+                n_events = n  # every generated event counts in the normalisation, detected or not
+                valid_mask = np.isfinite(rate_values) & np.isfinite(energy_values) & (energy_values > 0)
+                if energy_range is not None and len(energy_range) == 2:
+                    emin, emax = sorted(float(e) for e in energy_range)
+                    valid_mask &= (energy_values >= emin) & (energy_values <= emax)
+                rate_values, energy_values = rate_values[valid_mask], energy_values[valid_mask]
+
+                if n_events > 0 and len(energy_values) > 0 and energy_values.max() > energy_values.min():
+                    bin_edges = np.logspace(np.log10(energy_values.min()), np.log10(energy_values.max()), n_bins + 1)
+                    bin_centers = np.sqrt(bin_edges[:-1] * bin_edges[1:])
+                    scale = live_time / n_events
+                    counts = scale * np.histogram(energy_values, bin_edges, weights=rate_values)[0]
+                    errors = scale * np.sqrt(np.histogram(energy_values, bin_edges, weights=rate_values ** 2)[0])
+                    label = f'{years:g} yr: {counts.sum():.3g} events'
+                    self._draw_initial_energy_bins(
+                        ax, (plot_type, energy_axis, live_time, bool(kwargs.get('events_with_selection', False))), iteration,
+                        bin_edges, counts, bar_style, positive=events_logy, show=show_initial)
+                    if bar_style:
+                        self._draw_energy_bars(ax, bin_edges, bin_centers, counts,
+                                               yerr=errors if show_errors else None,
+                                               label=label, color='C2', positive=events_logy)
+                    else:
+                        ok = np.isfinite(counts) & ((counts > 0) if events_logy else True)
+                        ax.errorbar(bin_centers[ok], counts[ok], yerr=errors[ok] if show_errors else None,
+                                    fmt='o-', linewidth=2, markersize=8, capsize=4, color='C2', label=label)
+                    self._decade_energy_xaxis(ax)
+                    if events_logy and np.any(counts > 0):
+                        ax.set_yscale('log')
+                    ax.set_xlabel(self._energy_axis_label(energy_axis), fontsize=10)
+                    ax.set_ylabel('Expected detected events per bin', fontsize=10)
+                    ax.set_title(f'Detected Events vs Energy ({years:g} yr)', fontsize=12)
+                    ax.grid(True, alpha=0.3, which='both')
+                    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1.0,), numticks=50))
+                    ax.yaxis.set_major_formatter(LogFormatterMathtext(base=10))
+                    ax.yaxis.set_minor_locator(NullLocator())
+                    ax.legend()
+                else:
+                    ax.text(0.5, 0.5, 'No valid data', ha='center', va='center',
+                            transform=ax.transAxes, fontsize=14)
+            else:
+                ax.text(0.5, 0.5, 'Data not available\nProvide event_rate_per_event (AnalysisLoss) and event params',
+                        ha='center', va='center', transform=ax.transAxes, fontsize=12)
+
         elif plot_type == self.PLOT_LOSS_COMPONENTS:
             # Loss components plot from loss dictionary.
             #
@@ -8790,6 +9051,7 @@ class Visualizer:
         self._nn_distance_history = {}
         self._min_pairwise_distance_history = {}
         self._cost_history = {}
+        self._initial_energy_bins = {}
 
 def plot_nll_landscape(llrnet, signal_sampler, signal_surrogate_func,
                        param_names=None, param_ranges=None, n_points=50,

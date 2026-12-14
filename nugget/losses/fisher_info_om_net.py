@@ -599,10 +599,12 @@ class OMFisherNetLoss(LossFunction):
         w = tr / (tr + self.tau) if self.tau > 0 else torch.ones_like(tr)
         return ctx, ((y - self.target_mean) / self.target_std).to(dt), w.to(dt)
 
-    def _net_loss(self, ctx, y, w):
+    def _net_loss(self, ctx, y, w, rows_per_event=None, event_weight=0.0, event_tau=1.0):
+        """-> (loss, event-level term or None). With rows_per_event and event_weight > 0 the
+        rows are whole events, rows_per_event consecutive rows each ('mc' only)."""
         out = self.net(ctx)
         if self.target_mode == 'exact':
-            return (w * ((out - y) ** 2).mean(1)).sum() / w.sum().clamp_min(1e-12)
+            return (w * ((out - y) ** 2).mean(1)).sum() / w.sum().clamp_min(1e-12), None
         # 'mc': squared error per entry in linear F' space, each over a scale that
         # depends on the input only (the detached prediction): minimiser E[F' | c]
         yy = out * self.target_std.to(out.dtype) + self.target_mean.to(out.dtype)
@@ -610,13 +612,57 @@ class OMFisherNetLoss(LossFunction):
         iu, ju, fw = self._triu(out.device)
         s = Fp.diagonal(dim1=1, dim2=2).detach() + self.tau_diag.to(out.dtype)  # (B, P)
         rel = (Fp[:, iu, ju] - y) / torch.sqrt(s[:, iu] * s[:, ju])
-        return (fw.to(out.dtype) * rel ** 2).sum(1).mean()
+        loss = (fw.to(out.dtype) * rel ** 2).sum(1).mean()
+        if not (rows_per_event and event_weight):
+            return loss, None
+        ev = self._event_loss(Fp, y, rows_per_event, event_tau)
+        return loss + event_weight * ev.to(loss.dtype), ev
+
+    def _event_loss(self, Fp, y, rows_per_event, event_tau=1.0):
+        """Whitened error of each event's summed F' (net frame, all its rows):
+        ||C^-1 (S_net - S_target) C^-T||_F^2 = tr(W^-1 D W^-1 D), C C^T = W = sg(S_net) +
+        event_tau * diag(tau_diag).
+
+        The second-order KL between the two Gaussians: it measures the error relative to the
+        event's information in every direction, including the weak ones (energy once the
+        angles are profiled) that per-entry errors hardly see but every marginal resolution
+        depends on. W depends on the input only, so the minimiser stays the conditional mean
+        (MC targets remain unbiased). Directions with less than ~one median row's
+        information (tau_diag) count as known to be uninformative. In float64: W spans ~10
+        orders of magnitude.
+        """
+        P, R = self.P, int(rows_per_event)
+        iu, ju, _ = self._triu(Fp.device)
+        T = torch.zeros_like(Fp)
+        T[:, iu, ju] = y
+        T[:, ju, iu] = y
+        S_net = Fp.double().reshape(-1, R, P, P).sum(1)
+        S_tgt = T.double().reshape(-1, R, P, P).sum(1)
+        W = S_net.detach() + torch.diag_embed(event_tau * self.tau_diag.double().to(Fp.device))
+        C, info = torch.linalg.cholesky_ex(W)
+        ok = info == 0
+        if not bool(ok.any()):
+            return S_net.sum() * 0.0
+        D = (S_net - S_tgt)[ok]
+        C = C[ok]
+        X = torch.linalg.solve_triangular(C, D, upper=False)                   # C^-1 D
+        X = torch.linalg.solve_triangular(C, X.transpose(1, 2), upper=False)   # C^-1 D C^-T
+        return (X ** 2).sum((1, 2)).mean()
+
+    @staticmethod
+    def _rows_per_event(batch):
+        """Rows per event of a targets batch: equal, consecutive blocks of event_id."""
+        counts = torch.unique_consecutive(batch['event_id'], return_counts=True)[1]
+        if counts.numel() == 0 or bool((counts != counts[0]).any()):
+            raise ValueError("the event-level loss needs every event as the same number of "
+                             "consecutive rows (as OMFisherTargets / StringFisherTargets give)")
+        return int(counts[0])
 
     def fit_online(self, targets, n_steps=20_000, events_per_step=16, updates_per_step=4,
                    batch_size=4096, buffer_size=200_000, warmup_events=256,
                    n_val_events=512, val_every=100, early_stopping_patience=20,
                    grad_clip=1.0, save_every=None, checkpoint_path=None,
-                   val_targets=None, verbose=True):
+                   val_targets=None, verbose=True, event_weight=0.0, event_tau=1.0):
         """Train on (event, OM) pairs drawn on the fly by ``targets`` (OMFisherTargets).
 
         Every step draws events_per_step fresh events into a replay buffer and takes
@@ -627,18 +673,33 @@ class OMFisherNetLoss(LossFunction):
         val_targets if given (e.g. exact targets while training on 'mc' ones, so the
         validation loss is the true error rather than error plus target noise).
         Validation runs every val_every steps; patience and save_every count those.
+
+        event_weight > 0 ('mc' only) adds event_weight times the event-level term
+        (_event_loss): each event's rows summed, as a detector sums its OMs, and the sum's
+        whitened error. Per-entry errors that cancel or add up in the sum -- the couplings
+        that decide every marginal resolution -- are then trained directly. Minibatches are
+        then whole events (batch_size // rows per event of them), the buffer keeps events
+        intact, and the validation loss includes the term. event_tau scales its floor.
         """
         for t in (targets, val_targets):
             if t is not None and list(t.fisher_params) != self.fisher_params:
                 raise ValueError(f"targets give {t.fisher_params}, loss has "
                                  f"{self.fisher_params}")
+        if event_weight and self.target_mode != 'mc':
+            raise ValueError("event_weight needs target_mode='mc' (its loss is in linear F space)")
         if self.net is None:
             self.build_network()
         self.net.requires_grad_(True)
         warm = targets(warmup_events)
         if self.context_mean is None:
             self.fit_normalisers(warm)
-        val = self._standardise((val_targets or targets)(n_val_events))
+        val_batch = (val_targets or targets)(n_val_events)
+        R = R_val = None
+        if event_weight:
+            R, R_val = self._rows_per_event(warm), self._rows_per_event(val_batch)
+            buffer_size = max(buffer_size // R, 1) * R          # whole events only
+        ev_kw = dict(event_weight=event_weight, event_tau=event_tau)
+        val = self._standardise(val_batch)
 
         dev, dt = self.device, self.param_dtype
         buf = [torch.empty(buffer_size, d, device=dev, dtype=dt)
@@ -662,14 +723,20 @@ class OMFisherNetLoss(LossFunction):
                 total_steps=n_steps * updates_per_step, pct_start=self.warmup_frac)
 
         best_val, patience, t0 = float('inf'), 0, time.time()
-        tl_sum, tl_n, n_val = 0.0, 0, 0
+        tl_sum, te_sum, tl_n, n_val = 0.0, 0.0, 0, 0
+        train_ev, val_ev = [], []
         for step in range(1, n_steps + 1):
             push(targets(events_per_step))
             self.net.train()
             for _ in range(updates_per_step):
-                i = torch.randint(fill, (min(batch_size, fill),), device=dev)
+                if R:
+                    # whole events: rows j R .. j R + R - 1 of random event slots j
+                    j = torch.randint(fill // R, (max(batch_size // R, 1),), device=dev)
+                    i = (j.unsqueeze(1) * R + torch.arange(R, device=dev)).reshape(-1)
+                else:
+                    i = torch.randint(fill, (min(batch_size, fill),), device=dev)
                 self.optimizer.zero_grad()
-                loss = self._net_loss(buf[0][i], buf[1][i], buf[2][i])
+                loss, ev_loss = self._net_loss(buf[0][i], buf[1][i], buf[2][i], R, **ev_kw)
                 loss.backward()
                 if grad_clip:
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), grad_clip)
@@ -678,16 +745,21 @@ class OMFisherNetLoss(LossFunction):
                         self.lr_scheduler.last_epoch + 1 < self.lr_scheduler.total_steps:
                     self.lr_scheduler.step()
                 tl_sum += loss.item()
+                te_sum += 0.0 if ev_loss is None else ev_loss.item()
                 tl_n += 1
 
             if step % val_every == 0 or step == n_steps:
                 self.net.eval()
                 with torch.no_grad():
-                    vl = self._net_loss(*val).item()
-                tl = tl_sum / max(tl_n, 1)
-                tl_sum, tl_n, n_val = 0.0, 0, n_val + 1
+                    vl, ve = self._net_loss(*val, R_val, **ev_kw)
+                vl = vl.item()
+                tl, te = tl_sum / max(tl_n, 1), te_sum / max(tl_n, 1)
+                tl_sum, te_sum, tl_n, n_val = 0.0, 0.0, 0, n_val + 1
                 self.train_losses.append(tl)
                 self.val_losses.append(vl)
+                if R:
+                    train_ev.append(te)
+                    val_ev.append(ve.item())
                 if vl < best_val:
                     best_val, patience = vl, 0
                     self.best_state_dict = {k: v.detach().clone()
@@ -698,7 +770,8 @@ class OMFisherNetLoss(LossFunction):
                     patience += 1
                 if verbose:
                     el = time.time() - t0
-                    print(f"step {step}/{n_steps}  train {tl:.5f}  val {vl:.5f}  "
+                    evs = (f" (event {te:.5f})", f" (event {val_ev[-1]:.5f})") if R else ("", "")
+                    print(f"step {step}/{n_steps}  train {tl:.5f}{evs[0]}  val {vl:.5f}{evs[1]}  "
                           f"buffer {fill:,}  ({el:.0f}s, {el / step:.2f} s/step)",
                           flush=True)
                 if save_every and checkpoint_path and n_val % save_every == 0:
@@ -715,8 +788,11 @@ class OMFisherNetLoss(LossFunction):
         if checkpoint_path:
             self.save_model(checkpoint_path, state=self.best_state_dict)
         self._freeze()
-        return {'train_loss': self.train_losses, 'val_loss': self.val_losses,
+        hist = {'train_loss': self.train_losses, 'val_loss': self.val_losses,
                 'val_every': val_every}
+        if R:
+            hist.update(train_event_loss=train_ev, val_event_loss=val_ev, event_weight=event_weight)
+        return hist
 
     # ---------------- loss ----------------
 

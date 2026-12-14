@@ -61,6 +61,15 @@ def _scatter(values, index, n, fill):
     return full.index_copy(0, index.to(values.device), values)
 
 
+def _energy_axes(event):
+    """The vis plots' energy-axis choices: neutrino energy, and the muon energy (at the detector once
+    propagated) if the event was converted."""
+    axes = {'neutrino_energy': neutrino_energy(event)}
+    if 'neutrino_energy' in event:
+        axes['muon_energy'] = event['energy']
+    return axes
+
+
 def poisson_fisher_matrix(mu, grad_mu):
     """F_jk = sum_b dmu_b/dj * dmu_b/dk / mu_b, with grad_mu of shape (n_params, n_bins)."""
     g = grad_mu / torch.sqrt(mu.clamp_min(1e-12))
@@ -369,6 +378,8 @@ class AnalysisLoss(LossFunction):
             selection = torch.sigmoid((math.log(energy_res_threshold) - torch.log(rel_res)) / energy_res_softness)
 
         # w_i and dw_i/dphi_j; the flux gradients are constants, geometry enters via sim weights, efficiency, selection and resolution
+        # N_gen the sim weights were computed with: the batch, unless sim_weight_kwargs set it.
+        n_gen = n_all if precomputed_sim_weights is not None else (gen.get('n_gen') or n_all)
         acceptance = live_time * sim_weights * detector_effs * selection
         total_weights = acceptance * flux_weights
         # Excluded parameters get no dmu/dphi row: they are treated as known, so they drop out of the
@@ -415,8 +426,11 @@ class AnalysisLoss(LossFunction):
             'analysis_replay': replay,
             # The events the *_per_event values belong to (the visualizer's vs-energy / vs-zenith plots
             # read them); the accumulator concatenates them over batches like the per-event values.
-            'resolution_params': [{'energy': e['energy'], 'zenith': e['zenith'], 'azimuth': e['azimuth']}
-                                  for e in signal_event_params],
+            'resolution_params': [{'energy': e['energy'], 'zenith': e['zenith'], 'azimuth': e['azimuth'],
+                                   **_energy_axes(e)} for e in signal_event_params],
+            # Detected-event rate (Hz) of each event as if it alone were generated (no selection): the expected
+            # count in an energy bin is live_time * sum(rate) / number of pooled events. Read by events_vs_energy.
+            'event_rate_per_event': (sim_weights * detector_effs * flux_weights).detach() * n_gen,
         }
         if 'energy' in binning_vars:
             out['energy_resolution_per_event'] = widths[binning_vars.index('energy')]
@@ -437,7 +451,7 @@ class AnalysisLoss(LossFunction):
             out['effective_area_per_event'] = area * detector_effs #* selection
             out['injection_area_per_event'] = injection_area
             out['effective_area_params'] = [{'energy': neutrino_energy(e), 'zenith': e['zenith'], 'azimuth': e['azimuth'],
-                                             'position': e['position']} for e in signal_event_params]
+                                             'position': e['position'], **_energy_axes(e)} for e in signal_event_params]
         return out
 
     def fisher_head(self, mu, grad_mu, param_names, **kwargs):

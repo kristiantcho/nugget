@@ -69,18 +69,20 @@ def _causal(x, t, slowness, t_extra, block=2048):
     return out
 
 
-def cluster_multiplicity(om, t, om_pos, group_index=1.38, t_extra=25.0, max_multiplicity=None):
+def cluster_multiplicity(om, t, om_pos, group_index=1.38, t_extra=25.0, max_multiplicity=None,
+                         return_hits=False):
     """Distinct OMs in the largest causal cluster of the L2 hits (om, t): per primary hit, the
     later hits causally related to it, thinned by dropping the least-connected hit until all
-    pairs are related (the paper's clique step); the max over primaries."""
+    pairs are related (the paper's clique step); the max over primaries. return_hits: also the
+    indices into (om, t) of that cluster's hits."""
     if len(t) == 0:
-        return 0
+        return (0, np.empty(0, dtype=np.int64)) if return_hits else 0
     o = np.argsort(t, kind='stable')
     om, t = om[o], t[o]
     x = om_pos[om]
     slowness = group_index / C_VAC
     cap = math.inf if max_multiplicity is None else max_multiplicity
-    best = 1
+    best, hits = 1, o[:1]
     for i in range(len(t)):
         # a cluster has no more OMs than hits
         if len(t) - i <= best:
@@ -101,10 +103,13 @@ def cluster_multiplicity(om, t, om_pos, group_index=1.38, t_extra=25.0, max_mult
             deg -= A[j]
             n -= 1
         if n > best:
-            best = max(best, len(np.unique(om[cand[alive]])))
+            k = len(np.unique(om[cand[alive]]))
+            if k > best:
+                best, hits = k, o[cand[alive]]
         if best >= cap:
-            return int(cap)
-    return int(best)
+            break
+    best = int(min(best, cap))
+    return (best, hits) if return_hits else best
 
 
 # --------------------------------------------------------------------------- #
@@ -132,14 +137,15 @@ class TriggerSurrogateDataset(Dataset):
     strings drawn per event, their number per batch): the surrogate's inputs and M of one
     simulated response (0 when the sub-geometry sees no light, no pulse or no L2 hit).
     deterministic: every batch's draws are a function of seed and its indices, so a validation
-    set is the same on every pass."""
+    set is the same on every pass. extra_columns: more per-event parquet columns, kept in
+    self.source.event_columns."""
 
     def __init__(self, parquet_path, geometry_csv_path, energy_column='neutrino_energy',
                  num_events_per_epoch=None, seed=None, uniform_energy_zenith=True,
                  n_energy_bins=20, n_coszen_bins=20, n_strings_range=(10, 500),
                  om_drop_prob=0.5, om_drop_range=(0.0, 0.5), pulse_params=None,
                  trigger_params=None, parquet_dir_is_arrival=True, deterministic=False,
-                 event_filter=None, verbose=True):
+                 event_filter=None, extra_columns=(), verbose=True):
         unknown = set(trigger_params or {}) - set(TRIGGER_DEFAULTS)
         if unknown:
             raise ValueError(f"unknown trigger parameters {sorted(unknown)}")
@@ -150,7 +156,9 @@ class TriggerSurrogateDataset(Dataset):
             n_strings_range=n_strings_range, om_drop_prob=om_drop_prob,
             om_drop_range=om_drop_range, uniform_energy_zenith=uniform_energy_zenith,
             n_energy_bins=n_energy_bins, n_coszen_bins=n_coszen_bins,
-            event_filter=event_filter, event_columns=VERTEX_COLUMNS, verbose=verbose)
+            event_filter=event_filter,
+            event_columns=tuple(dict.fromkeys((*VERTEX_COLUMNS, *extra_columns))),
+            verbose=verbose)
         src, geo = self.source, self.source.geometry
         self._seed = 0 if seed is None and deterministic else seed
         self.deterministic = bool(deterministic)
@@ -306,18 +314,26 @@ class TriggerSurrogate:
         return self.log_mean(batch['om_pos'], batch['om_mask'], batch['str_mask'],
                              batch['vertex'], batch['travel'], batch['log10_e'])
 
+    def as_trained(self, event_params):
+        """Sampler events -> the inputs it was trained on: the interaction vertex and neutrino
+        energy for energy_type='neutrino'; a muon-level surrogate takes the propagated muon."""
+        if self.energy_type != 'neutrino':
+            return event_params
+        return [{**e, 'position': e.get('interaction_vertex', e['position']),
+                 'energy': e.get('neutrino_energy', e['energy'])} for e in event_params]
+
     def predict_geometry(self, points_3d, event_params, string_xy=None, events_per_batch=64,
                          amp=False):
-        """(n_events,) E[M] of event_params (sampler dicts: travel directions, 'energy' of
-        self.energy_type) in the detector points_3d, differentiable in points_3d. Points form
-        strings by exact (x, y)."""
+        """(n_events,) E[M] of event_params (sampler dicts: travel directions; see as_trained)
+        in the detector points_3d, differentiable in points_3d. Points form strings by exact
+        (x, y)."""
         self.net.eval()
         pts = torch.as_tensor(points_3d, device=self.device)
         row, n_rows = point_strings(pts, string_xy)
         idx = string_layout(row, n_rows)
         om_pos, om_mask = pts[idx.clamp(min=0)], idx >= 0
         str_mask = om_mask.any(1)
-        V, U, logE = _event_tensors(event_params, self.device)
+        V, U, logE = _event_tensors(self.as_trained(event_params), self.device)
         out = []
         for s in range(0, len(V), events_per_batch):
             B = len(V[s:s + events_per_batch])
@@ -508,4 +524,4 @@ class TriggerSurrogateLoss(LossFunction):
             w = torch.as_tensor(w, device=t.device, dtype=t.dtype)
             eff = (w * t).sum() / w.sum()
         return {'trigger_surrogate_loss': 1.0 - eff, 'trigger_surrogate_efficiency': eff,
-                'trigger_surrogate_t_per_event': t, 'trigger_surrogate_m_per_event': m}
+                't_per_event': t, 'trigger_surrogate_m_per_event': m}

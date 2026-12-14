@@ -430,7 +430,10 @@ class Optimizer():
             + [0]
         )
         self._stopped_early_on_nan = False
+        # Read by the gradient accumulators (loss_repeats_initial: more repeats on the first iteration).
+        self.first_iteration = max_iter
         for it in range(max_iter, max_iter+n_iter):
+            self.current_iteration = it
             if self._stopped_early_on_nan:
                 break
             nan_retries = 0
@@ -606,6 +609,7 @@ class Optimizer():
                 
                 break
 
+        self.current_iteration = None  # calls outside the loop use the normal repeats
         if self._stopped_early_on_nan:
             # The iteration that triggered the stop never ran the usual save block
             # (its history was rolled back), so make sure the last non-NaN geometry
